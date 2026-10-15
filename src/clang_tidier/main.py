@@ -1,38 +1,50 @@
 #!/usr/bin/env python3
-# This file is a part of marzer/clang-tidier and is subject to the the terms of the MIT license.
+# This file is a part of marzer/clang-tidier and is subject to the terms of the MIT license.
 # Copyright (c) Mark Gillard <mark.gillard@outlook.com.au>
 # See https://github.com/marzer/clang-tidier/blob/main/LICENSE.txt for the full license text.
 # SPDX-License-Identifier: MIT
 
 import argparse
+import concurrent.futures as futures
+import contextlib
+import json
 import multiprocessing
+import os
+import platform
 import re
 import shutil
 import signal
 import subprocess
 import sys
-import misk
-import platform
-import json
-import os
-import concurrent.futures as futures
-from typing import Tuple, List
 from io import StringIO
 from pathlib import Path
+from typing import Optional
 
 import colorama
+import misk
 
 from . import paths
 from .colour import *
 from .version import *
 
 NEWLINE = "\n"
+IS_WINDOWS = platform.system() == r'Windows' or os.name == r'nt'
 IS_WORKER = False
 STOP = None
 FATAL_ERROR = None
 SESSION_FILE_LOCK = None
 PROBLEMATIC_FILE_COUNT = None
 ANSI_ESCAPE_CODES = re.compile(r'(?:\x1B[@-_]|[\x80-\x9F])[0-?]*[ -/]*[@-~]')
+CMAKE_PCH_INCLUDE = re.compile(r'-Xclang\s+-include-pch\s+-Xclang\s+([^\s]*?cmake[_-]pch[.]h(?:xx|pp|\+\+|h)?[.]pch)')
+UNWANTED_ARGS = (
+    r'-Wl,[a-zA-Z0-9_+=-]+',
+    r'-fsanitize(=[a-zA-Z0-9_+-]+)?',
+    r'-f(no-)?(time-trace|pch-(instantiate-templates|debuginfo|codegen|preprocess|validate-input-files-content))[a-zA-Z0-9_+=-]*',
+    r'-static-asan[a-zA-Z0-9_+=-]*',
+    r'-g(gdb[0-9]?|btf|dwarf)[a-zA-Z0-9_+=-]*',
+    r'-s',
+    r'-W(no-)?(error=)?[a-z][a-zA-Z0-9_+-]*',
+)
 
 
 def error(text):
@@ -48,13 +60,46 @@ def sigint_handler(signal, frame):
         sys.exit(0)
 
 
-def initialize_worker():
+@contextlib.contextmanager
+def sigint_blocked():
+    if not hasattr(signal, 'pthread_sigmask'):
+        yield
+        return
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})
+
+
+def initialize_worker(stop, fatal_error, problematic_file_count, session_file_lock):
     global IS_WORKER
+    global STOP
+    global FATAL_ERROR
+    global PROBLEMATIC_FILE_COUNT
+    global SESSION_FILE_LOCK
     IS_WORKER = True
+    STOP = stop
+    FATAL_ERROR = fatal_error
+    PROBLEMATIC_FILE_COUNT = problematic_file_count
+    SESSION_FILE_LOCK = session_file_lock
+    colorama.init()
     signal.signal(signal.SIGINT, sigint_handler)
+    if hasattr(signal, 'pthread_sigmask'):
+        with contextlib.suppress(SystemExit):
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})
 
 
-def clean_clang_tidy_output(s: str):
+def worker_count(threads: Optional[int], jobs: int) -> int:
+    count = min(os.cpu_count() or 1, jobs)
+    if threads is not None:
+        count = min(count, threads)
+    if IS_WINDOWS:
+        count = min(count, 61)
+    return max(count, 1)
+
+
+def clean_clang_tidy_output(s: Optional[str]) -> str:
     if s is None:
         return ''
 
@@ -73,9 +118,86 @@ def clean_clang_tidy_output(s: str):
     return s.strip()
 
 
-def find_upwards(name: str, files=True, directories=False, start_dir: Path = Path.cwd()) -> Path:
+def parse_clang_tidy_version(output: str) -> Optional[tuple[int, int, int]]:
+    m = re.search(r'\b[vV]?([0-9]+?)[.]([0-9]+?)(?:[.]([0-9]+?))?\b', clean_clang_tidy_output(output))
+    if m is None:
+        return None
+    return (int(m[1]), int(m[2]), int(m[3]) if m[3] is not None else 0)
+
+
+def make_clang_tidy_command(
+    exe: str, version: tuple[int, int, int], compile_db: Path, source: Path, fix: bool = False, plugins=()
+) -> list[str]:
+    return (
+        [
+            exe,
+            rf'-p={compile_db.parent}',
+            '--quiet',
+            '--warnings-as-errors=-*',  # none
+            '--extra-arg=-D__clang_tidy__',
+        ]
+        + (['--use-color=false'] if version[0] >= 12 else [])
+        + (['--allow-no-checks'] if version[0] >= 19 else [])
+        + (['--fix'] if fix else [])
+        + [rf'--load={p}' for p in plugins]
+        + [str(source)]
+    )
+
+
+def parse_batch(text: Optional[str]) -> tuple[int, int]:
+    text = text.strip() if text is not None else ''
+    if not text:
+        return (1, 1)
+    m = re.fullmatch(r'\s*([+-]?[0-9]+)[/\\: \t.,-]+?([+-]?[0-9]+)\s*', text)
+    if not m:
+        raise ValueError(rf"could not parse batch information from '{bright(text)}'")
+    batch = (int(m[1]), int(m[2]))
+    if batch[0] <= 0 or batch[1] <= 0:
+        raise ValueError(r"values must be positive integers")
+    if batch[0] > batch[1]:
+        raise ValueError(r"index must not be greater than count")
+    return batch
+
+
+def sanitise_compile_command(command: str, pch: bool = False) -> tuple[str, Optional[Path]]:
+    command = str(command).strip()
+    dropped_pch = None
+    # massage CMake PCH into behaving
+    include_pch = CMAKE_PCH_INCLUDE.search(command)
+    if include_pch:
+        pch_path = Path(include_pch[1])
+        if not pch or not pch_path.is_file():
+            dropped_pch = pch_path
+            command = command[: include_pch.start()] + command[include_pch.end() :]
+    # remove warning flags and other args that muck things up (e.g. GCC flags clang doesn't understand)
+    command += ' '
+    for arg in UNWANTED_ARGS:
+        command = re.sub(rf'\s+{arg}\b', ' ', command)
+    return command.strip(), dropped_pch
+
+
+def filter_sources(
+    sources: list[Path], include: Optional[list[str]] = None, exclude: Optional[list[str]] = None
+) -> list[Path]:
+    include_patterns = [re.compile(s) for s in include] if include else []
+    exclude_patterns = [re.compile(s) for s in exclude] if exclude else []
+    return [
+        s
+        for s in sources
+        if (not include_patterns or any(p.search(str(s)) for p in include_patterns))
+        and not any(p.search(str(s)) for p in exclude_patterns)
+    ]
+
+
+def split_plugin_paths(text: str) -> list[str]:
+    parts = re.split(r'[;' + (r'' if IS_WINDOWS else r':') + r']+', str(text))
+    parts = [p.strip() for p in parts]
+    return [p for p in parts if p]
+
+
+def find_upwards(name: str, files=True, directories=False, start_dir: Optional[Path] = None) -> Optional[Path]:
     assert name is not None
-    assert start_dir is not None
+    start_dir = Path.cwd() if start_dir is None else start_dir
     prev = None
     while True:
         dir = start_dir.resolve() if prev is None else prev.parent
@@ -90,56 +212,120 @@ def find_upwards(name: str, files=True, directories=False, start_dir: Path = Pat
     return None
 
 
-def normalize_path(p: Path, relative_to: Path = Path.cwd(), relative=False) -> Path:
+def find_compile_db(cwd: Path) -> Optional[Path]:
+    # look in cwd
+    if (cwd / 'compile_commands.json').is_file():
+        return cwd / 'compile_commands.json'
+    # search one step downwards
+    for dir in sorted(cwd.iterdir()):
+        if dir.is_dir() and (dir / 'compile_commands.json').is_file():
+            return dir / 'compile_commands.json'
+    # search upwards
+    return find_upwards('compile_commands.json', start_dir=cwd)
 
+
+def normalize_path(p: Path, relative_to: Optional[Path] = None, relative=False) -> Path:
     p = misk.coerce_path(p).resolve()
     if not relative:
         return p
-    relative_to = misk.coerce_path(relative_to).resolve()
+    relative_to = misk.coerce_path(Path.cwd() if relative_to is None else relative_to).resolve()
     try:
         return Path(os.path.relpath(str(p), str(relative_to)))
-    except:
+    except ValueError:
         return p
 
 
 def record_file_completed(session_file: Path, source_file: Path):
-    global SESSION_FILE_LOCK
-    SESSION_FILE_LOCK.acquire()
-    try:
-        source_file = str(source_file)
+    assert SESSION_FILE_LOCK is not None
+    with SESSION_FILE_LOCK:
+        key = str(source_file)
         session_file.touch()
         with open(str(session_file), encoding='utf-8', mode='r+') as f:
-            session = json.load(f)
-            session: dict
+            text = f.read()
+            session = json.loads(text) if text.strip() else dict()
             assert isinstance(session, dict)
             if 'sources' not in session:
                 session['sources'] = dict()
-            if source_file not in session['sources']:
-                session['sources'][source_file] = dict()
-            session['sources'][source_file]['completed'] = True
+            if key not in session['sources']:
+                session['sources'][key] = dict()
+            session['sources'][key]['completed'] = True
             f.seek(0)
             json.dump(session, f, indent="\t")
             f.truncate()
-    finally:
-        SESSION_FILE_LOCK.release()
+
+
+def format_problems(
+    src_file: Path,
+    stdout: str,
+    stderr: str,
+    returncode: int = 0,
+    labels_only: bool = False,
+    werror: bool = False,
+    relative_paths: bool = False,
+) -> str:
+    both_have_content = bool(stdout and stderr)
+    indent = "    " if both_have_content else ""
+    msg = ''
+    for name, content in (('stdout', stdout), ('stderr', stderr)):
+        if not content:
+            continue
+        if both_have_content:
+            msg += f"\n  {name}:"
+        for line in content.splitlines():
+            if not line.strip():
+                continue
+            if labels_only and (re.match(r'^\s+', line) or re.match(r'^(.+?: )?note:', line)):
+                continue
+            msg += f"\n{indent}{line}"
+
+    leading_newline = False
+    if msg and labels_only:
+        msg = re.sub(
+            r'^.+?: warning: .+? \[([a-zA-Z0-9.,-]+)\]$',
+            lambda m: "\n".join([rf'[{x}]' for x in m[1].split(',')]),
+            msg,
+            flags=re.MULTILINE,
+        )
+        msg = re.sub(r'^[ \t]+.*$', '', msg, flags=re.MULTILINE)
+        msg = re.sub(r'\n\n+', '\n', msg)
+        labels = [x.strip() for x in msg.split()]
+        msg = "\n".join(sorted(misk.remove_duplicates([x for x in labels if x])))
+    elif msg:
+        msg = re.sub(
+            r'^(.+?): warning: (.+?) (\[[a-zA-Z0-9.,-]+\])$',
+            lambda m: rf'{m[1]}: {"error" if werror else "warning"}: {m[2]} {bright(m[3])}',
+            msg,
+            flags=re.MULTILINE,
+        )
+        msg = msg.replace(': error:', r': ' + bright('error:', colour='RED'))
+        msg = msg.replace(': warning:', r': ' + bright('warning:', colour='YELLOW'))
+        msg = msg.replace(': note:', r': ' + bright('note:', colour='CYAN'))
+        msg = msg.replace(str(src_file), bright(normalize_path(src_file, relative=relative_paths)))
+        msg = f'Problems found in {bright(normalize_path(src_file, relative=relative_paths))}:{msg}'
+        leading_newline = True
+    if returncode != 0:
+        msg += f"\nclang-tidy subprocess exited with code {returncode}."
+    msg = msg.strip()
+    if not msg:
+        return ''
+    return f'{NEWLINE if leading_newline else ""}{msg}'
 
 
 def worker(
     clang_tidy_exe: str,
-    clang_tidy_version: Tuple[int, int, int],
+    clang_tidy_version: tuple[int, int, int],
     compile_db: Path,
     werror: bool,
     src_file: Path,
-    session_file: Path,
+    session_file: Optional[Path],
     labels_only: bool,
     relative_paths: bool,
     fix: bool,
-    plugins: List[List[str]],
+    plugins: list,
 ):
-    global STOP
-    global FATAL_ERROR
-    global PROBLEMATIC_FILE_COUNT
-    global SESSION_FILE_LOCK
+    assert STOP is not None
+    assert FATAL_ERROR is not None
+    assert PROBLEMATIC_FILE_COUNT is not None
     if STOP.is_set():
         return
 
@@ -148,18 +334,9 @@ def worker(
         src_file = misk.coerce_path(src_file).resolve()
 
         proc = subprocess.run(
-            [
-                clang_tidy_exe,
-                rf'-p={compile_db.parent}',
-                '--quiet',
-                '--warnings-as-errors=-*',  # none
-                '--extra-arg=-D__clang_tidy__',
-            ]
-            + (['--use-color=false'] if clang_tidy_version[0] >= 12 else [])
-            + (['--allow-no-checks'] if clang_tidy_version[0] >= 19 else [])
-            + (['--fix'] if fix else [])
-            + ([rf'--load={p[0]}' for p in plugins])
-            + [src_file],
+            make_clang_tidy_command(
+                clang_tidy_exe, clang_tidy_version, compile_db, src_file, fix, [p[0] for p in plugins]
+            ),
             cwd=str(Path.cwd()),
             encoding='utf-8',
             capture_output=True,
@@ -171,145 +348,90 @@ def worker(
 
         stdout = clean_clang_tidy_output(proc.stdout)
         stderr = clean_clang_tidy_output(proc.stderr)
-        stdout = ['stdout', stdout, find_error(stdout)]
-        stderr = ['stderr', stderr, find_error(stderr)]
+        stdout_has_error = find_error(stdout)
+        stderr_has_error = find_error(stderr)
 
-        if fix and proc.returncode == 0 and stdout[2] and not stderr[2]:
-            m = re.fullmatch(r'clang-tidy\s+applied\s+([0-9]+)\s+of\s+([0-9]+)\s+(suggested\s+)?fixes[.]?', stderr[1])
+        if fix and proc.returncode == 0 and stdout_has_error and not stderr_has_error:
+            m = re.fullmatch(r'clang-tidy\s+applied\s+([0-9]+)\s+of\s+([0-9]+)\s+(suggested\s+)?fixes[.]?', stderr)
             if m and m[1] == m[2]:
-                stdout[2] = False
+                stdout_has_error = False
 
-        found_error = stdout[2] or stderr[2]
-        both_have_content = stdout[1] and stderr[1]
-        either_have_content = stdout[1] or stderr[1]
-        indent = "    " if both_have_content else ""
+        found_error = stdout_has_error or stderr_has_error
+        if proc.returncode == 0 and not found_error:
+            if session_file:
+                record_file_completed(session_file, src_file)
+            if not labels_only:
+                print(f'No problems found in {bright(normalize_path(src_file, relative=relative_paths))}.', flush=True)
+            return
 
         if proc.returncode != 0:
             FATAL_ERROR.set()
         if found_error:
             with PROBLEMATIC_FILE_COUNT.get_lock():
                 PROBLEMATIC_FILE_COUNT.value += 1
-        if proc.returncode != 0 or found_error:
-            if werror:
-                STOP.set()
-            msg = ''
-            leading_newline = False
-            if either_have_content:
-                if not labels_only:
-                    leading_newline = True
-                    msg += f'Problems found in {bright(normalize_path(src_file, relative=relative_paths))}:'
-                for name, content, _ in (stdout, stderr):
-                    if not content:
-                        continue
-                    if both_have_content:
-                        msg += f"\n  {name}:"
-                    for line in content.splitlines():
-                        if not line.strip():
-                            continue
-                        if labels_only and (re.match(r'^\s+', line) or re.match(r'^(.+?: )?note:', line)):
-                            continue
-                        s = f"\n{indent}{line}"
-                        msg += s
-
-                    if labels_only:
-                        msg = re.sub(
-                            r'^.+?: warning: .+? \[([a-zA-Z0-9.,-]+)\]$',
-                            lambda m: "\n".join([rf'[{x}]' for x in m[1].split(',')]),
-                            msg,
-                            flags=re.MULTILINE,
-                        )
-                        msg = re.sub(r'^\s+?.*?$', '', msg, flags=re.MULTILINE)
-                        msg = re.sub(r'\n\n+', '\n', msg)
-                        msg = [x.strip() for x in msg.split()]
-                        msg = "\n".join(sorted(misk.remove_duplicates([x for x in msg if x])))
-                    else:
-                        msg = re.sub(
-                            r'^(.+?): warning: (.+?) (\[[a-zA-Z0-9.,-]+\])$',
-                            lambda m: rf'{m[1]}: {"error" if werror else "warning"}: {m[2]} {bright(m[3])}',
-                            msg,
-                            flags=re.MULTILINE,
-                        )
-                        msg = msg.replace(': error:', r': ' + bright('error:', colour='RED'))
-                        msg = msg.replace(': warning:', r': ' + bright('warning:', colour='YELLOW'))
-                        msg = msg.replace(': note:', r': ' + bright('note:', colour='CYAN'))
-                        msg = msg.replace(str(src_file), bright(normalize_path(src_file, relative=relative_paths)))
-            if proc.returncode != 0:
-                msg += f"\nclang-tidy subprocess exited with code {proc.returncode}."
-            msg = msg.strip()
-            if msg:
-                print(f'{NEWLINE if leading_newline else ""}{msg}', flush=True)
-        else:
-            if session_file:
-                record_file_completed(session_file, src_file)
-            if not labels_only:
-                print(f'No problems found in {bright(normalize_path(src_file, relative=relative_paths))}.', flush=True)
+        if werror:
+            STOP.set()
+        msg = format_problems(src_file, stdout, stderr, proc.returncode, labels_only, werror, relative_paths)
+        if msg:
+            print(msg, flush=True)
 
     except Exception as exc:
         STOP.set()
-        if not isinstance(exc, KeyboardInterrupt):
-            print(rf'[{type(exc).__name__}] {exc}')
-            FATAL_ERROR.set()
-            raise
+        print(rf'[{type(exc).__name__}] {exc}')
+        FATAL_ERROR.set()
+        raise
 
 
-def make_boolean_optional_arg(args: argparse.ArgumentParser, name: str, default, help='', **kwargs):
+def make_boolean_optional_arg(parser: argparse.ArgumentParser, name: str, default, help='', **kwargs):
     name = name.strip().lstrip('-')
-    if sys.version_info >= (3, 9):  # novermin
-        args.add_argument(rf'--{name}', default=default, help=help, action=argparse.BooleanOptionalAction, **kwargs)
-    else:
-        dest = name.replace(r'-', r'_')
-        args.add_argument(rf'--{name}', action=r'store_true', help=help, dest=dest, default=default, **kwargs)
-        args.add_argument(
-            rf'--no-{name}',
-            action=r'store_false',
-            help=(help if help == argparse.SUPPRESS else None),
-            dest=dest,
-            default=default,
-            **kwargs,
-        )
+    action = parser.add_argument(rf'--{name}', default=default, action=argparse.BooleanOptionalAction, **kwargs)
+    action.help = help
 
 
 def main_impl():
-    args = argparse.ArgumentParser(
+    parser = argparse.ArgumentParser(
         description=r'clang-tidy runner for C and C++ projects.',
         epilog=rf'v{VERSION_STRING} - github.com/marzer/clang-tidier',
     )
-    args.add_argument(r'--version', action=r'store_true', help=r"print the version and exit", dest=r'print_version')
-    args.add_argument(
+    parser.add_argument(r'--version', action=r'store_true', help=r"print the version and exit", dest=r'print_version')
+    parser.add_argument(
         r"compile_db_path",
         type=Path,
         nargs=r'?',
         default=None,
         help="path to compile_commands.json, or a directory containing it (default: discover automatically)",
     )
-    args.add_argument(
+    parser.add_argument(
         r"--include", type=str, nargs='+', metavar=r"<regex>", help=rf"regular expression to select source files."
     )
-    args.add_argument(
+    parser.add_argument(
         r"--exclude", type=str, nargs='+', metavar=r"<regex>", help=rf"regular expression to exclude source files."
     )
-    args.add_argument(r'--werror', action=r'store_true', help=r'stop on the first file that emits warnings')
-    args.add_argument(
-        r"--threads", type=int, metavar=r"<num>", default=os.cpu_count(), help=rf"number of threads to use."
-    )
-    args.add_argument(r"--batch", type=str, metavar=r"num/denom", default="1/1", help=rf"batch subdivisions.")
+    parser.add_argument(r'--werror', action=r'store_true', help=r'stop on the first file that emits warnings')
+    parser.add_argument(r"--threads", type=int, metavar=r"<num>", default=None, help=rf"number of threads to use.")
+    parser.add_argument(r"--batch", type=str, metavar=r"num/denom", default="1/1", help=rf"batch subdivisions.")
     make_boolean_optional_arg(
-        args, r'session', default=True, help=r'saves run information so subsequent re-runs may avoid re-scanning files.'
+        parser,
+        r'session',
+        default=True,
+        help=r'saves run information so subsequent re-runs may avoid re-scanning files.',
     )
     make_boolean_optional_arg(
-        args, r'relative-paths', default=False, help=r'show paths as relative to CWD where possible.'
+        parser, r'relative-paths', default=False, help=r'show paths as relative to CWD where possible.'
     )
-    make_boolean_optional_arg(args, r'external', default=False, help=r'include sources from external/system locations.')
     make_boolean_optional_arg(
-        args, r'pch', default=False, help=r'include build-system-generated precompiled header sources.'
+        parser, r'external', default=False, help=r'include sources from external/system locations.'
     )
-    make_boolean_optional_arg(args, r'fix', default=False, help=r'attempt to apply clang-tidy fixes where possible.')
-    args.add_argument(r"--plugins", type=str, nargs='+', metavar=r"<path...>", help=rf"one or more plugins to load.")
-    args.add_argument(r"--plugin", type=str, nargs='+', help=argparse.SUPPRESS)
-    args.add_argument(r"--load", type=str, nargs='+', help=argparse.SUPPRESS)
-    args.add_argument(r'--where', action=r'store_true', help=argparse.SUPPRESS)
-    args.add_argument(r'--labels-only', action=r'store_true', help=argparse.SUPPRESS)
-    args = args.parse_args()
+    make_boolean_optional_arg(
+        parser, r'pch', default=False, help=r'include build-system-generated precompiled header sources.'
+    )
+    make_boolean_optional_arg(parser, r'fix', default=False, help=r'attempt to apply clang-tidy fixes where possible.')
+    parser.add_argument(r"--plugins", type=str, nargs='+', metavar=r"<path...>", help=rf"one or more plugins to load.")
+    parser.add_argument(r"--plugin", type=str, nargs='+', help=argparse.SUPPRESS)
+    parser.add_argument(r"--load", type=str, nargs='+', help=argparse.SUPPRESS)
+    parser.add_argument(r'--where', action=r'store_true', help=argparse.SUPPRESS)
+    parser.add_argument(r'--labels-only', action=r'store_true', help=argparse.SUPPRESS)
+    args = parser.parse_args()
 
     if args.print_version:
         print(VERSION_STRING)
@@ -322,41 +444,24 @@ def main_impl():
     if not args.labels_only:
         print(rf'{bright("clang-tidier", colour="cyan")} v{VERSION_STRING} - github.com/marzer/clang-tidier')
     global STOP
-    STOP = multiprocessing.Event()
+    context = multiprocessing.get_context('spawn')
+    STOP = context.Event()
 
     # parse batch number
-    args.batch = args.batch.strip() if args.batch is not None else ''
-    args.batch = args.batch if args.batch else '1/1'
-    m = re.fullmatch(r'\s*([+-]?[0-9]+)[/\\: \t.,-]+?([+-]?[0-9]+)\s*', args.batch)
-    if not m:
-        return rf"batch: could not parse batch information from '{bright(args.batch)}'"
-    args.batch = (int(m[1]), int(m[2]))
-    if args.batch[0] <= 0 or args.batch[1] <= 0:
-        return rf"batch: values must be positive integers"
-    if args.batch[0] > args.batch[1]:
-        return rf"batch: index must not be greater than count"
+    try:
+        batch = parse_batch(args.batch)
+    except ValueError as err:
+        return rf"batch: {err}"
 
     # find compile_commands.json
     if args.compile_db_path is None:
-        # look in cwd
-        if (Path.cwd() / 'compile_commands.json').is_file():
-            args.compile_db_path = Path.cwd() / 'compile_commands.json'
-        # search one step downwards
+        args.compile_db_path = find_compile_db(Path.cwd())
         if args.compile_db_path is None:
-            for dir in Path.cwd().iterdir():
-                if dir.is_dir() and (dir / 'compile_commands.json').is_file():
-                    args.compile_db_path = dir / 'compile_commands.json'
-                    break
-        # search upwards
-        if args.compile_db_path is None:
-            args.compile_db_path = find_upwards('compile_commands.json')
-        if args.compile_db_path is not None:
-            if not args.labels_only:
-                print(
-                    rf"Found compilation database {bright(normalize_path(args.compile_db_path, relative=args.relative_paths))}"
-                )
-        else:
             return rf"could not find {bright('compile_commands.json')}"
+        if not args.labels_only:
+            print(
+                rf"Found compilation database {bright(normalize_path(args.compile_db_path, relative=args.relative_paths))}"
+            )
     else:
         if args.compile_db_path.exists() and args.compile_db_path.is_dir():
             args.compile_db_path /= 'compile_commands.json'
@@ -364,12 +469,9 @@ def main_impl():
             return rf"compilation database {bright(args.compile_db_path)} did not exist or was not a file"
 
     # read compilation db
-    compile_db = None
-    with open(str(args.compile_db_path), encoding='utf-8') as f:
-        db_text = f.read()
-        compile_db = json.loads(db_text)
-    if not isinstance(compile_db, (list, tuple)):
-        return rf"expected array at root of {bright('clang-tidy')}; saw {type(compile_db).__name__}"
+    compile_db = json.loads(args.compile_db_path.read_text(encoding='utf-8'))
+    if not isinstance(compile_db, list):
+        return rf"expected array at root of {bright(args.compile_db_path.name)}; saw {type(compile_db).__name__}"
     if not compile_db:
         print("no work to do.")
         return 0
@@ -384,7 +486,6 @@ def main_impl():
         source = compile_db[i]
         if not isinstance(source, dict):
             return rf"expected source [{i}] as JSON object; saw {type(source).__name__}"
-        source: dict
         # sanity-check file path
         file = source.get('file', None)
         if file is None:
@@ -424,41 +525,18 @@ def main_impl():
         command = source.get('command', None)
         if command is None:
             return rf"expected source '{file}' to have key {bright('command')}"
-        command = str(command).strip()
-        # massage CMake PCH into behaving
-        include_pch = re.search(
-            r'-Xclang\s+-include-pch\s+-Xclang\s+([^\s]*?cmake[_-]pch[.]h(?:xx|pp|\+\+|h)?[.]pch)', command
-        )
-        if include_pch:
-            pch_path = Path(include_pch[1])
-            if pch_path in invalid_pchs or not (pch_path.exists() and pch_path.is_file()) or not args.pch:
-                invalid_pchs.add(pch_path)
-                command = command[: include_pch.start()] + command[include_pch.end() :]
-        # remove warning flags and other args that muck things up (e.g. GCC flags clang doesn't understand)
-        UNWANTED_ARGS = (
-            r'-Wl,[a-zA-Z0-9_+=-]+',
-            r'-fsanitize(=[a-zA-Z0-9_+-]+)?',
-            r'-f(no-)?(time-trace|pch-(instantiate-templates|debuginfo|codegen|preprocess|validate-input-files-content))[a-zA-Z0-9_+=-]*',
-            r'-static-asan[a-zA-Z0-9_+=-]*',
-            r'-g(gdb[0-9]?|btf|dwarf)[a-zA-Z0-9_+=-]*',
-            r'-s',
-            r'-W(no-)?(error=)?[a-z][a-zA-Z0-9_+-]*',
-        )
-        command += ' '
-        for arg in UNWANTED_ARGS:
-            command = re.sub(rf'\s+{arg}\b', ' ', command)
+        command, dropped_pch = sanitise_compile_command(command, args.pch)
+        if dropped_pch is not None:
+            invalid_pchs.add(dropped_pch)
         # commit back to db
-        source['command'] = command.strip()
+        source['command'] = command
         source['file'] = str(file)
         sources.append(file)
     compile_db.sort(key=lambda x: x["file"])
     sources = misk.remove_duplicates(sorted([s for s in sources if s is not None]))
 
     # apply batching
-    sources_ = []
-    for i in range(args.batch[0] - 1, len(sources), args.batch[1]):
-        sources_.append(sources[i])
-    sources = sources_
+    sources = sources[batch[0] - 1 :: batch[1]]
 
     if not sources:
         print("no work to do.")
@@ -480,35 +558,7 @@ def main_impl():
     compile_db_hash = misk.sha1(json.dumps(compile_db, indent="\t"))
 
     # apply include and exclude filters
-    if not args.include:
-        args.include = []
-    if not args.exclude:
-        args.exclude = []
-    args.include = [re.compile(s) for s in args.include]
-    args.exclude = [re.compile(s) for s in args.exclude]
-    for i in range(len(sources)):
-        source = sources[i]
-        sources[i] = None
-        # apply include filter
-        if args.include:
-            include = False
-            for filter in args.include:
-                if filter.search(str(source)):
-                    include = True
-                    break
-            if not include:
-                continue
-        # apply exclude filter
-        if args.exclude:
-            include = True
-            for filter in args.exclude:
-                if filter.search(str(source)):
-                    include = False
-                    break
-            if not include:
-                continue
-        sources[i] = source
-    sources = [s for s in sources if s is not None]
+    sources = filter_sources(sources, args.include, args.exclude)
     if not sources:
         print("no work to do.")
         return 0
@@ -534,26 +584,19 @@ def main_impl():
 
     # query the actual version
     try:
-        clang_tidy_version_output = clean_clang_tidy_output(
+        detected_version = parse_clang_tidy_version(
             subprocess.run(
                 [clang_tidy_exe, '--version'], cwd=str(Path.cwd()), encoding='utf-8', capture_output=True
             ).stdout
         )
-        clang_tidy_version_output = re.search(
-            r'\b[vV]?([0-9]+?)[.]([0-9]+?)(?:[.]([0-9]+?))?\b', clang_tidy_version_output
-        )
-        if clang_tidy_version_output is not None:
-            clang_tidy_version = (
-                int(clang_tidy_version_output[1]),
-                int(clang_tidy_version_output[2]),
-                int(clang_tidy_version_output[3]) if clang_tidy_version_output[3] is not None else 0,
-            )
+        if detected_version is not None:
+            clang_tidy_version = detected_version
             if not args.labels_only:
                 print(
                     rf"Detected {bright(rf'clang-tidy v{clang_tidy_version[0]}.{clang_tidy_version[1]}.{clang_tidy_version[2]}')}"
                 )
             clang_tidy_label = rf'clang-tidy-{clang_tidy_version[0]}'
-    except:
+    except Exception:
         pass  # a failure here doesn't really matter, it's just for finer-grained version checking
     if STOP.is_set():
         return 0
@@ -561,9 +604,8 @@ def main_impl():
     # plugins:
     plugins = []
     if True:
-
         # helper for sanity-checking plugins
-        def process_plugins(plugins_in: List[str], from_env=False):
+        def process_plugins(plugins_in: list[str], from_env=False):
             plugins = [str(p).strip() for p in plugins_in]
             plugins = [p for p in plugins if p]
             plugins = misk.remove_duplicates(sorted(plugins))
@@ -608,11 +650,7 @@ def main_impl():
         # enumerate plugins from env
         env_plugins = []
         for key in ('CLANG_TIDY_PLUGINS', 'CLANG_TIDIER_PLUGINS'):
-            e = str(os.getenv(key, ''))
-            e = re.split(r'[;' + (r'' if (platform.system() == r'Windows' or os.name == r'nt') else r':') + r']+', e)
-            e = [p.strip() for p in e]
-            e = [p for p in e if p]
-            env_plugins += e
+            env_plugins += split_plugin_paths(os.getenv(key, ''))
         process_plugins(env_plugins, True)
         env_plugins = [p for p in env_plugins if p not in plugins]
 
@@ -629,7 +667,7 @@ def main_impl():
         plugins = [[str(p), p.stat().st_mtime_ns] for p in plugins]
 
     # detect git + filter out gitignored files
-    if find_upwards(".git", files=False, directories=True, start_dir=args.compile_db_path.parent) is not None:
+    if find_upwards(".git", files=True, directories=True, start_dir=args.compile_db_path.parent) is not None:
         if shutil.which('git') is not None:
             ignored_sources = set()
             ignored_dirs = set()
@@ -689,7 +727,7 @@ def main_impl():
         try:
             misk.delete_file(compile_db_tmp_path)
             misk.delete_directory(compile_db_tmp_path.parent)
-        except:
+        except Exception:
             pass
 
     if invalid_pchs and args.pch:
@@ -710,11 +748,11 @@ def main_impl():
             try:
                 with open(session_file, encoding='utf-8') as f:
                     session = json.load(f)
-            except:
+            except Exception:
                 print(rf"{bright(rf'warning:', 'yellow')} session could not be resumed: could not read session file")
                 try:
                     session_file.unlink()
-                except:
+                except OSError:
                     pass
         if session is None:
             session = dict()
@@ -724,7 +762,6 @@ def main_impl():
         session_reset_reason = ''
 
         def reset_session(reason: str):
-            nonlocal session
             nonlocal session_was_reset
             nonlocal session_reset_reason
             nonlocal write_session
@@ -800,7 +837,6 @@ def main_impl():
         any_completed = False
         all_completed = True
         for source in sources:
-            source: Path
             source_key = str(source.resolve())
             if source_key not in session['sources']:
                 session['sources'][source_key] = dict()
@@ -846,7 +882,7 @@ def main_impl():
     else:
         try:
             session_file.unlink()
-        except:
+        except OSError:
             pass
     if STOP.is_set():
         delete_temp_compile_db()
@@ -856,47 +892,46 @@ def main_impl():
     global FATAL_ERROR
     global PROBLEMATIC_FILE_COUNT
     global SESSION_FILE_LOCK
-    FATAL_ERROR = multiprocessing.Event()
-    PROBLEMATIC_FILE_COUNT = multiprocessing.Value('i', 0)
-    SESSION_FILE_LOCK = multiprocessing.Lock()
+    FATAL_ERROR = context.Event()
+    PROBLEMATIC_FILE_COUNT = context.Value('i', 0)
+    SESSION_FILE_LOCK = context.Lock()
     if not args.labels_only:
         print(rf'Running {bright(clang_tidy_label)} on {len(sources)} file{"s" if len(sources) > 1 else ""}')
     with futures.ProcessPoolExecutor(
-        max_workers=max(min(os.cpu_count(), len(sources), args.threads), 1), initializer=initialize_worker
+        max_workers=worker_count(args.threads, len(sources)),
+        mp_context=context,
+        initializer=initialize_worker,
+        initargs=(STOP, FATAL_ERROR, PROBLEMATIC_FILE_COUNT, SESSION_FILE_LOCK),
     ) as executor:
-        jobs = [
-            executor.submit(
-                worker,
-                clang_tidy_exe,
-                clang_tidy_version,
-                compile_db_tmp_path,
-                args.werror,
-                f,
-                session_file if session is not None else None,
-                args.labels_only,
-                args.relative_paths,
-                args.fix,
-                plugins,
-            )
-            for f in sources
-        ]
+        with sigint_blocked():
+            jobs = [
+                executor.submit(
+                    worker,
+                    clang_tidy_exe,
+                    clang_tidy_version,
+                    compile_db_tmp_path,
+                    args.werror,
+                    f,
+                    session_file if session is not None else None,
+                    args.labels_only,
+                    args.relative_paths,
+                    args.fix,
+                    plugins,
+                )
+                for f in sources
+            ]
         for future in futures.as_completed(jobs):
             if STOP.is_set():
                 future.cancel()
                 continue
             try:
                 future.result()
-            except Exception as exc:
+            except Exception:
                 STOP.set()
-                try:
-                    executor.shutdown(wait=False, cancel_futures=True)
-                except TypeError:
-                    executor.shutdown(wait=False)
-                if not isinstance(exc, KeyboardInterrupt):
-                    print(rf'[{type(exc).__name__}] {exc}')
-                    FATAL_ERROR.set()
-                    delete_temp_compile_db()
-                    raise
+                executor.shutdown(wait=False, cancel_futures=True)
+                FATAL_ERROR.set()
+                delete_temp_compile_db()
+                raise
 
     if FATAL_ERROR.is_set():
         delete_temp_compile_db()

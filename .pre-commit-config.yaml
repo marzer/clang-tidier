@@ -1,19 +1,26 @@
-default_language_version:
-    python: python3
-
-exclude: ^[.]
-
 repos:
-    - repo: https://github.com/netromdk/vermin
-      rev: v1.7.0
+    - repo: local
       hooks:
-          - id: vermin
-            args:
-                - -t=3.8-
-                - --violations
-                - --verbose
-                - --eval-annotations
-                - --backport
-                - argparse
-                - --backport
-                - typing
+          - id: ruff-check
+            name: ruff check
+            entry: ruff check --fix --force-exclude
+            language: system
+            types_or: [python, pyi]
+            require_serial: true
+          - id: ruff-format
+            name: ruff format
+            entry: ruff format --force-exclude
+            language: system
+            types_or: [python, pyi]
+            require_serial: true
+
+    - repo: https://github.com/pre-commit/pre-commit-hooks
+      rev: v6.0.0
+      hooks:
+          - id: check-toml
+          - id: check-yaml
+          - id: end-of-file-fixer
+          - id: trailing-whitespace
+            exclude: \.md$
+          - id: mixed-line-ending
+            args: [--fix=lf]

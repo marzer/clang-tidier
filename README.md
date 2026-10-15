@@ -4,7 +4,7 @@ A simple `clang-tidy` runner for C and C++ projects.
 
 ## Installation
 
-`clang-tidier` requires Python 3.8 or higher, as well as some version of `clang-tidy` visible on the system PATH.
+`clang-tidier` requires Python 3.9 or higher, as well as some version of `clang-tidy` visible on the system PATH.
 
 ```
 pip3 install clang-tidier
@@ -15,17 +15,16 @@ pip3 install clang-tidier
 `clang-tidier` is a command-line application
 
 ```
-usage: clang-tidier [-h] [--version] [--include <regex> [<regex> ...]] [--exclude <regex> [<regex> ...]]
-                    [--werror] [--threads <num>] [--batch num/denom] [--session | --no-session]
-                    [--relative-paths | --no-relative-paths] [--fix | --no-fix]
-                    [--plugins <path...> [<path...> ...]]
+usage: clang-tidier [-h] [--version] [--include <regex> [<regex> ...]] [--exclude <regex> [<regex> ...]] [--werror]
+                    [--threads <num>] [--batch num/denom] [--session | --no-session]
+                    [--relative-paths | --no-relative-paths] [--external | --no-external] [--pch | --no-pch]
+                    [--fix | --no-fix] [--plugins <path...> [<path...> ...]]
                     [compile_db_path]
 
 clang-tidy runner for C and C++ projects.
 
 positional arguments:
-  compile_db_path       path to compile_commands.json, or a directory containing it (default: discover
-                        automatically)
+  compile_db_path       path to compile_commands.json, or a directory containing it (default: discover automatically)
 
 options:
   -h, --help            show this help message and exit
@@ -41,11 +40,14 @@ options:
                         saves run information so subsequent re-runs may avoid re-scanning files.
   --relative-paths, --no-relative-paths
                         show paths as relative to CWD where possible.
+  --external, --no-external
+                        include sources from external/system locations.
+  --pch, --no-pch       include build-system-generated precompiled header sources.
   --fix, --no-fix       attempt to apply clang-tidy fixes where possible.
   --plugins <path...> [<path...> ...]
                         one or more plugins to load.
 
-v0.9.0 - github.com/marzer/clang-tidier
+v0.11.2 - github.com/marzer/clang-tidier
 ```
 
 ## Clang-tidy plugins
@@ -63,8 +65,16 @@ via environment variable will be ignored with a warning if they are not found.
 
 ## Exit codes
 
-| Value                                | Meaning                |
-| :----------------------------------- | :--------------------- |
-| 0                                    | No issues were found   |
-| 1                                    | Issues were found      |
-| -1                                   | A fatal error occurred |
+| Value | Meaning                                         |
+| :---- | :---------------------------------------------- |
+| 0     | No issues were found                            |
+| 1     | Issues were found                               |
+| 2     | The command line could not be parsed            |
+| 255   | A fatal error occurred (shows as -1 on Windows) |
+
+A bad `--batch` value and a missing compilation database or plugin are fatal errors.
+
+## Contributing
+
+See [CONTRIBUTING.md](https://github.com/marzer/clang-tidier/blob/main/CONTRIBUTING.md) for the development setup,
+the tests and how releases are made.
