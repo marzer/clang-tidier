@@ -7,6 +7,7 @@
 import importlib
 import json
 import os
+import re
 import threading
 from pathlib import Path
 
@@ -15,17 +16,23 @@ import pytest
 from clang_tidier.colour import bright
 from clang_tidier.main import (
     clean_clang_tidy_output,
+    drop_note_fixes,
+    every_diagnostic_has_a_fix,
     filter_sources,
     find_compile_db,
     find_upwards,
     format_problems,
+    header_filter_args,
     make_clang_tidy_command,
+    misreads_header_filters,
     normalize_path,
     parse_batch,
     parse_clang_tidy_version,
     record_file_completed,
     sanitise_compile_command,
+    scratch_directory,
     split_plugin_paths,
+    unhide_cmake_pch_headers,
     worker_count,
 )
 from clang_tidier.version import VERSION, VERSION_STRING
@@ -107,10 +114,118 @@ def test_clang_tidy_command_points_at_the_compile_db_and_ends_with_the_source():
     assert command[-3:] == ['--load=/p/one.so', '--load=/p/two.so', str(Path('/src/a.cpp'))]
 
 
+def test_clang_tidy_command_exporting_fixes_applies_none():
+    command = make_clang_tidy_command(
+        'clang-tidy',
+        (18, 1, 8),
+        Path('/b/compile_commands.json'),
+        Path('/s/a.cpp'),
+        export_fixes=Path('/scratch/fixes/0.part'),
+    )
+    assert f'--export-fixes={Path("/scratch/fixes/0.part")}' in command
+    assert '--fix' not in command
+
+
 def test_clang_tidy_command_without_fix_or_plugins():
     command = make_clang_tidy_command('clang-tidy', (18, 1, 8), Path('/b/compile_commands.json'), Path('/s/a.cpp'))
-    assert '--fix' not in command
+    assert not [c for c in command if c.startswith(('--fix', '--export-fixes'))]
     assert not [c for c in command if c.startswith('--load=')]
+
+
+@pytest.mark.parametrize(
+    'version,misreads',
+    [
+        ((18, 1, 8), False),
+        ((19, 1, 0), True),
+        ((19, 1, 7), True),
+        ((20, 1, 2), True),
+        ((20, 1, 3), False),
+        ((21, 1, 0), False),
+    ],
+)
+def test_header_filters_are_misread_from_clang_tidy_19_to_20_1_2(version, misreads):
+    assert misreads_header_filters(version) == misreads
+
+
+@pytest.mark.parametrize(
+    'header_filter,exclude_header_filter,expected',
+    [
+        ("'.*'", "''", ['--header-filter=.*', '--exclude-header-filter=']),
+        ("'it''s/.*'", 'build/gen', ["--header-filter=it's/.*", '--exclude-header-filter=build/gen']),
+        ('"/j\u00fcrgen/\\\\.h"', "''", ['--header-filter=/j\u00fcrgen/\\.h', '--exclude-header-filter=']),
+        ('"\\e"', "'x'", ['--exclude-header-filter=x']),
+    ],
+    ids=['single_quoted', 'escaped_quote_and_plain', 'double_quoted', 'undecodable'],
+)
+def test_header_filter_args_reads_both_filters_from_a_dumped_config(header_filter, exclude_header_filter, expected):
+    config = (
+        '---\n'
+        "Checks:          '-*,readability-braces-around-statements'\n"
+        f'HeaderFilterRegex: {header_filter}\n'
+        f'ExcludeHeaderFilterRegex: {exclude_header_filter}\n'
+        'SystemHeaders:   false\n'
+        '...\n'
+    )
+    assert header_filter_args(config) == expected
+
+
+def test_header_filter_args_skips_a_filter_the_config_lacks():
+    assert header_filter_args("---\nHeaderFilterRegex: '.*'\n...\n") == ['--header-filter=.*']
+    assert header_filter_args('') == []
+
+
+UNFIXABLE_DIAGNOSTIC = '''\
+  - DiagnosticName:  clang-diagnostic-parentheses
+    DiagnosticMessage:
+      Message:         using the result of an assignment as a condition without parentheses
+      FilePath:        '/src/a.cpp'
+      FileOffset:      25
+      Replacements:    []
+    Notes:
+      - Message:         place parentheses around the assignment to silence this warning
+        FilePath:        '/src/a.cpp'
+        FileOffset:      25
+        Replacements:
+          - FilePath:        '/src/a.cpp'
+            Offset:          23
+            Length:          0
+            ReplacementText: '('
+    Level:           Warning
+    BuildDirectory:  '/build'
+'''
+
+FIXABLE_DIAGNOSTIC = '''\
+  - DiagnosticName:  readability-braces-around-statements
+    DiagnosticMessage:
+      Message:         statement should be inside braces
+      FilePath:        '/src/a.cpp'
+      FileOffset:      29
+      Replacements:
+        - FilePath:        '/src/a.cpp'
+          Offset:          29
+          Length:          0
+          ReplacementText: ' {'
+    Level:           Warning
+    BuildDirectory:  '/build'
+'''
+
+
+def exported_fixes(*diagnostics: str) -> str:
+    return "---\nMainSourceFile:  '/src/a.cpp'\nDiagnostics:\n" + ''.join(diagnostics) + '...\n'
+
+
+def test_note_fixes_are_dropped_and_the_rest_of_each_diagnostic_kept():
+    kept = drop_note_fixes(exported_fixes(UNFIXABLE_DIAGNOSTIC, FIXABLE_DIAGNOSTIC))
+    assert 'Notes:' not in kept
+    assert "ReplacementText: '('" not in kept
+    assert "ReplacementText: ' {'" in kept
+    assert kept.count('    Level:           Warning\n    BuildDirectory:  ') == 2
+    assert kept.endswith('...\n')
+
+
+def test_a_file_counts_as_fixed_only_when_every_diagnostic_carries_its_own_fix():
+    assert every_diagnostic_has_a_fix(drop_note_fixes(exported_fixes(FIXABLE_DIAGNOSTIC)))
+    assert not every_diagnostic_has_a_fix(drop_note_fixes(exported_fixes(UNFIXABLE_DIAGNOSTIC, FIXABLE_DIAGNOSTIC)))
 
 
 @pytest.mark.parametrize(
@@ -181,6 +296,90 @@ def test_sanitise_compile_command_drops_a_missing_cmake_pch_even_with_pch(tmp_pa
     command, dropped_pch = sanitise_compile_command(f'clang++ -Xclang -include-pch -Xclang {pch} -c a.cpp', pch=True)
     assert command.split() == ['clang++', '-c', 'a.cpp']
     assert dropped_pch == pch
+
+
+def test_sanitise_compile_command_drops_a_cmake_pch_at_a_quoted_path():
+    pch = Path('/build dir/CMakeFiles/x.dir/cmake_pch.hxx.pch')
+    command, dropped_pch = sanitise_compile_command(f'clang++ -Xclang -include-pch -Xclang "{pch}" -c a.cpp')
+    assert command.split() == ['clang++', '-c', 'a.cpp']
+    assert dropped_pch == pch
+
+
+def quoted(path: Path) -> str:
+    return f'"{path}"' if ' ' in str(path) else str(path)
+
+
+def cmake_pch_header(build: Path, prologue: str) -> Path:
+    header = build / 'CMakeFiles' / 'x.dir' / 'cmake_pch.hxx'
+    header.parent.mkdir(parents=True)
+    header.write_text(f'/* generated by CMake */\n\n{prologue}\n#include "/src/sign.hpp"\n', encoding='utf-8')
+    return header
+
+
+def forced_include(command: str) -> Path:
+    m = re.search(r'-include\s+(?:-Xclang\s+)?("[^"]*"|\S+)', command)
+    assert m is not None, command
+    return Path(m[1].strip('"'))
+
+
+@pytest.mark.parametrize(
+    'prologue', ['#pragma clang system_header', '#pragma GCC system_header', '#pragma system_header']
+)
+@pytest.mark.parametrize('flag', ['-Xclang -include -Xclang', '-include'])
+@pytest.mark.parametrize('build_name', ['build', 'build dir'])
+def test_unhide_cmake_pch_headers_includes_a_copy_without_the_prologue(tmp_path, prologue, flag, build_name):
+    header = cmake_pch_header(tmp_path / build_name, prologue)
+    original = header.read_text(encoding='utf-8')
+    compile_db = [{'directory': str(tmp_path), 'command': f'c++ {flag} {quoted(header)} -c a.cpp', 'file': 'a.cpp'}]
+    unhide_cmake_pch_headers(compile_db, tmp_path / 'scratch')
+    command = compile_db[0]['command']
+    assert command.startswith(f'c++ {flag} ') and command.endswith(' -c a.cpp'), command
+    copy = forced_include(command)
+    assert copy.is_relative_to(tmp_path / 'scratch')
+    lines = copy.read_text(encoding='utf-8').splitlines()
+    assert lines == ['/* generated by CMake */', '', '', '#include "/src/sign.hpp"']
+    assert header.read_text(encoding='utf-8') == original
+
+
+def test_unhide_cmake_pch_headers_leaves_a_header_without_a_prologue_alone(tmp_path):
+    header = cmake_pch_header(tmp_path / 'build', '')
+    command = f'c++ -include {quoted(header)} -c a.cpp'
+    compile_db = [{'directory': str(tmp_path), 'command': command, 'file': 'a.cpp'}]
+    unhide_cmake_pch_headers(compile_db, tmp_path / 'scratch')
+    assert compile_db[0]['command'] == command
+
+
+def test_unhide_cmake_pch_headers_leaves_a_command_that_loads_a_binary_pch_alone(tmp_path):
+    header = cmake_pch_header(tmp_path / 'build', '#pragma clang system_header')
+    pch = header.with_name(f'{header.name}.pch')
+    command = f'clang++ -Xclang -include-pch -Xclang {quoted(pch)} -Xclang -include -Xclang {quoted(header)} -c a.cpp'
+    compile_db = [{'directory': str(tmp_path), 'command': command, 'file': 'a.cpp'}]
+    unhide_cmake_pch_headers(compile_db, tmp_path / 'scratch')
+    assert compile_db[0]['command'] == command
+
+
+def test_unhide_cmake_pch_headers_copies_a_header_once_for_every_unit_including_it(tmp_path):
+    header = cmake_pch_header(tmp_path / 'build', '#pragma clang system_header')
+    compile_db = [
+        {'directory': str(tmp_path), 'command': f'c++ -include {quoted(header)} -c {name}', 'file': name}
+        for name in ('a.cpp', 'b.cpp')
+    ]
+    unhide_cmake_pch_headers(compile_db, tmp_path / 'scratch')
+    first, second = (forced_include(entry['command']) for entry in compile_db)
+    assert first == second
+    assert first != header
+
+
+def test_each_scratch_directory_is_new_and_is_deleted_on_leaving_it(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli.paths, 'TEMP', tmp_path / 'clang-tidier')
+    with scratch_directory() as first, scratch_directory() as second:
+        assert first != second
+        (first / 'compile_commands.json').write_text('[]', encoding='utf-8')
+    assert not first.exists()
+    assert not second.exists()
+    with pytest.raises(KeyError), scratch_directory() as third:
+        raise KeyError
+    assert not third.exists()
 
 
 SOURCES = [Path('/src/a.cpp'), Path('/src/b.cpp'), Path('/src/sub/c.cpp')]

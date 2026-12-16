@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -47,6 +48,15 @@ def clang_tidy() -> str:
     pytest.skip('clang-tidy was not found')
 
 
+@pytest.fixture(scope='session')
+def clang_apply_replacements() -> str:
+    for name in ['clang-apply-replacements'] + [f'clang-apply-replacements-{v}' for v in range(50, 6, -1)]:
+        exe = shutil.which(name)
+        if exe is not None:
+            return exe
+    pytest.skip('clang-apply-replacements was not found')
+
+
 @pytest.fixture
 def project(tmp_path) -> Path:
     directory = tmp_path / 'project'
@@ -55,20 +65,39 @@ def project(tmp_path) -> Path:
     return directory
 
 
-@pytest.fixture
-def run_cli(tmp_path):
+def cli_process(tmp_path: Path, args, cwd=None, env=None, entry=None) -> dict[str, Any]:
     inherited = {
         k: v for k, v in os.environ.items() if k not in ('PYCHARM_HOSTED', 'CLANG_TIDY_PLUGINS', 'CLANG_TIDIER_PLUGINS')
     }
+    return {
+        'args': [sys.executable, *(entry or [str(REPO / 'src' / '__main__.py')]), *[str(a) for a in args]],
+        'cwd': str(cwd or tmp_path),
+        'env': {**inherited, 'TMPDIR': str(tmp_path), **(env or {})},
+        'encoding': 'utf-8',
+    }
 
+
+@pytest.fixture
+def run_cli(tmp_path):
     def run(*args, cwd=None, env=None, entry=None) -> subprocess.CompletedProcess:
-        return subprocess.run(
-            [sys.executable, *(entry or [str(REPO / 'src' / '__main__.py')]), *[str(a) for a in args]],
-            cwd=str(cwd or tmp_path),
-            env={**inherited, 'TMPDIR': str(tmp_path), **(env or {})},
-            capture_output=True,
-            encoding='utf-8',
-            timeout=300,
-        )
+        return subprocess.run(**cli_process(tmp_path, args, cwd, env, entry), capture_output=True, timeout=300)
 
     return run
+
+
+@pytest.fixture
+def start_cli(tmp_path):
+    started = []
+
+    def start(*args, cwd=None, env=None, entry=None) -> subprocess.Popen:
+        process = subprocess.Popen(
+            **cli_process(tmp_path, args, cwd, env, entry), stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+        started.append(process)
+        return process
+
+    yield start
+    for process in started:
+        if process.poll() is None:
+            process.kill()
+        process.communicate()

@@ -16,6 +16,8 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
+from collections.abc import Iterator
 from io import StringIO
 from pathlib import Path
 from typing import Optional
@@ -33,9 +35,23 @@ IS_WORKER = False
 STOP = None
 FATAL_ERROR = None
 SESSION_FILE_LOCK = None
+OUTPUT_LOCK = None
 PROBLEMATIC_FILE_COUNT = None
 ANSI_ESCAPE_CODES = re.compile(r'(?:\x1B[@-_]|[\x80-\x9F])[0-?]*[ -/]*[@-~]')
-CMAKE_PCH_INCLUDE = re.compile(r'-Xclang\s+-include-pch\s+-Xclang\s+([^\s]*?cmake[_-]pch[.]h(?:xx|pp|\+\+|h)?[.]pch)')
+CMAKE_PCH_NAME = r'cmake[_-]pch[.]h(?:xx|pp|\+\+|h)?'
+
+
+def path_ending_in(name: str) -> str:
+    # cmake quotes a path with a space in it
+    return rf'(?:"(?:[^"]*[/\\])?{name}"|(?:[^\s"]*[/\\])?{name})(?=\s|$)'
+
+
+CMAKE_PCH_INCLUDE = re.compile(rf'-Xclang\s+-include-pch\s+-Xclang\s+({path_ending_in(CMAKE_PCH_NAME + r"[.]pch")})')
+CMAKE_PCH_HEADER_INCLUDE = re.compile(rf'(?<!\S)(-include\s+(?:-Xclang\s+)?)({path_ending_in(CMAKE_PCH_NAME)})')
+CMAKE_PCH_SOURCE = re.compile(rf'[/\\]{CMAKE_PCH_NAME}[.]c(?:xx|pp|\+\+|c)?$')
+SYSTEM_HEADER_PRAGMA = re.compile(
+    rb'^[ \t]*#[ \t]*pragma[ \t]+(?:(?:clang|GCC)[ \t]+)?system_header\b[^\r\n]*', re.MULTILINE
+)
 UNWANTED_ARGS = (
     r'-Wl,[a-zA-Z0-9_+=-]+',
     r'-fsanitize(=[a-zA-Z0-9_+-]+)?',
@@ -72,17 +88,19 @@ def sigint_blocked():
         signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})
 
 
-def initialize_worker(stop, fatal_error, problematic_file_count, session_file_lock):
+def initialize_worker(stop, fatal_error, problematic_file_count, session_file_lock, output_lock):
     global IS_WORKER
     global STOP
     global FATAL_ERROR
     global PROBLEMATIC_FILE_COUNT
     global SESSION_FILE_LOCK
+    global OUTPUT_LOCK
     IS_WORKER = True
     STOP = stop
     FATAL_ERROR = fatal_error
     PROBLEMATIC_FILE_COUNT = problematic_file_count
     SESSION_FILE_LOCK = session_file_lock
+    OUTPUT_LOCK = output_lock
     colorama.init()
     signal.signal(signal.SIGINT, sigint_handler)
     if hasattr(signal, 'pthread_sigmask'):
@@ -126,7 +144,14 @@ def parse_clang_tidy_version(output: str) -> Optional[tuple[int, int, int]]:
 
 
 def make_clang_tidy_command(
-    exe: str, version: tuple[int, int, int], compile_db: Path, source: Path, fix: bool = False, plugins=()
+    exe: str,
+    version: tuple[int, int, int],
+    compile_db: Path,
+    source: Path,
+    fix: bool = False,
+    plugins=(),
+    export_fixes: Optional[Path] = None,
+    header_filters=(),
 ) -> list[str]:
     return (
         [
@@ -139,9 +164,61 @@ def make_clang_tidy_command(
         + (['--use-color=false'] if version[0] >= 12 else [])
         + (['--allow-no-checks'] if version[0] >= 19 else [])
         + (['--fix'] if fix else [])
+        + ([rf'--export-fixes={export_fixes}'] if export_fixes is not None else [])
+        + list(header_filters)
         + [rf'--load={p}' for p in plugins]
         + [str(source)]
     )
+
+
+# clang-tidy 19.1.0 to 20.1.2 read the header filters from the wrong .clang-tidy
+def misreads_header_filters(version: tuple[int, int, int]) -> bool:
+    return (19, 0, 0) <= version < (20, 1, 3)
+
+
+def header_filter_args(dumped_config: str) -> list[str]:
+    args = []
+    for key, flag in (('HeaderFilterRegex', 'header-filter'), ('ExcludeHeaderFilterRegex', 'exclude-header-filter')):
+        m = re.search(rf'^{key}:[ \t]*(.*?)[ \t]*$', dumped_config, flags=re.MULTILINE)
+        if m is None:
+            continue
+        value = m[1]
+        if len(value) > 1 and value[0] == value[-1] == "'":
+            value = value[1:-1].replace("''", "'")
+        elif len(value) > 1 and value[0] == value[-1] == '"':
+            try:
+                value = json.loads(value)
+            except ValueError:
+                continue
+        args.append(rf'--{flag}={value}')
+    return args
+
+
+# clang-apply-replacements falls back to a note's fix where --fix would not
+def drop_note_fixes(exported: str) -> str:
+    kept = []
+    in_notes = False
+    for line in exported.splitlines(keepends=True):
+        if in_notes and len(line) - len(line.lstrip(' ')) > 4:
+            continue
+        in_notes = line.rstrip() == '    Notes:'
+        if not in_notes:
+            kept.append(line)
+    return ''.join(kept)
+
+
+def every_diagnostic_has_a_fix(exported: str) -> bool:
+    lines = [line.strip() for line in exported.splitlines()]
+    diagnostics = sum(1 for line in lines if line.startswith('- DiagnosticName:'))
+    fixes = [line.split(':', 1)[1].strip() for line in lines if line.startswith('Replacements:')]
+    return len(fixes) == diagnostics and '[]' not in fixes
+
+
+def find_apply_replacements(version: tuple[int, int, int]) -> Optional[str]:
+    for name in (rf'clang-apply-replacements-{version[0]}', 'clang-apply-replacements'):
+        if shutil.which(name):
+            return name
+    return None
 
 
 def parse_batch(text: Optional[str]) -> tuple[int, int]:
@@ -159,13 +236,17 @@ def parse_batch(text: Optional[str]) -> tuple[int, int]:
     return batch
 
 
+def unquote(text: str) -> str:
+    return text[1:-1] if len(text) > 1 and text[0] == text[-1] == '"' else text
+
+
 def sanitise_compile_command(command: str, pch: bool = False) -> tuple[str, Optional[Path]]:
     command = str(command).strip()
     dropped_pch = None
     # massage CMake PCH into behaving
     include_pch = CMAKE_PCH_INCLUDE.search(command)
     if include_pch:
-        pch_path = Path(include_pch[1])
+        pch_path = Path(unquote(include_pch[1]))
         if not pch or not pch_path.is_file():
             dropped_pch = pch_path
             command = command[: include_pch.start()] + command[include_pch.end() :]
@@ -174,6 +255,52 @@ def sanitise_compile_command(command: str, pch: bool = False) -> tuple[str, Opti
     for arg in UNWANTED_ARGS:
         command = re.sub(rf'\s+{arg}\b', ' ', command)
     return command.strip(), dropped_pch
+
+
+@contextlib.contextmanager
+def scratch_directory() -> Iterator[Path]:
+    paths.TEMP.mkdir(parents=True, exist_ok=True)
+    directory = Path(tempfile.mkdtemp(prefix='run_', dir=str(paths.TEMP)))
+    try:
+        yield directory
+    finally:
+        shutil.rmtree(str(directory), ignore_errors=True)
+
+
+# cmake starts its pch header with a system_header pragma, which hides every header the pch reaches from clang-tidy
+def unhide_cmake_pch_headers(compile_db: list, scratch: Path):
+    copies: dict[Path, Optional[Path]] = {}
+
+    def copy_without_pragma(header: Path) -> Optional[Path]:
+        try:
+            text = header.read_bytes()
+        except OSError:
+            return None
+        unhidden = SYSTEM_HEADER_PRAGMA.sub(b'', text)
+        if unhidden == text:
+            return None
+        copy = scratch / 'pch' / str(len(copies)) / header.name
+        copy.parent.mkdir(parents=True)
+        copy.write_bytes(unhidden)
+        return copy
+
+    def include_copy(include: re.Match, directory: Path) -> str:
+        header = directory / unquote(include[2])
+        if header not in copies:
+            copies[header] = copy_without_pragma(header)
+        copy = copies[header]
+        if copy is None:
+            return include[0]
+        path = copy.as_posix()
+        return include[1] + (f'"{path}"' if re.search(r'\s', path) else path)
+
+    for entry in compile_db:
+        command = entry['command']
+        # a binary pch has already made the headers it holds system headers
+        if CMAKE_PCH_INCLUDE.search(command):
+            continue
+        directory = Path(entry.get('directory') or '.')
+        entry['command'] = CMAKE_PCH_HEADER_INCLUDE.sub(lambda include: include_copy(include, directory), command)
 
 
 def filter_sources(
@@ -311,6 +438,13 @@ def format_problems(
     return f'{NEWLINE if leading_newline else ""}{msg}'
 
 
+# one print can be many writes, which interleave across workers
+def report(text: str):
+    assert OUTPUT_LOCK is not None
+    with OUTPUT_LOCK:
+        print(text, flush=True)
+
+
 def worker(
     clang_tidy_exe: str,
     clang_tidy_version: tuple[int, int, int],
@@ -322,6 +456,7 @@ def worker(
     relative_paths: bool,
     fix: bool,
     plugins: list,
+    fixes: Optional[Path],
 ):
     assert STOP is not None
     assert FATAL_ERROR is not None
@@ -333,9 +468,30 @@ def worker(
     try:
         src_file = misk.coerce_path(src_file).resolve()
 
+        header_filters = []
+        if misreads_header_filters(clang_tidy_version):
+            config = subprocess.run(
+                [clang_tidy_exe, rf'-p={compile_db.parent}', '--dump-config', str(src_file)],
+                cwd=str(Path.cwd()),
+                encoding='utf-8',
+                capture_output=True,
+                check=False,
+            )
+            if config.returncode == 0:
+                header_filters = header_filter_args(config.stdout)
+
+        # clang-apply-replacements reads only .yaml, so a worker killed mid-export leaves nothing it reads
+        exported = fixes.with_suffix('.part') if fixes is not None else None
         proc = subprocess.run(
             make_clang_tidy_command(
-                clang_tidy_exe, clang_tidy_version, compile_db, src_file, fix, [p[0] for p in plugins]
+                clang_tidy_exe,
+                clang_tidy_version,
+                compile_db,
+                src_file,
+                fix and exported is None,
+                [p[0] for p in plugins],
+                exported,
+                header_filters,
             ),
             cwd=str(Path.cwd()),
             encoding='utf-8',
@@ -351,17 +507,28 @@ def worker(
         stdout_has_error = find_error(stdout)
         stderr_has_error = find_error(stderr)
 
-        if fix and proc.returncode == 0 and stdout_has_error and not stderr_has_error:
+        fixes_pending = False
+        if exported is not None and exported.exists():
+            assert fixes is not None
+            # --fix applies nothing to a translation unit that failed to compile
+            if proc.returncode == 0:
+                text = drop_note_fixes(exported.read_text(encoding='utf-8'))
+                fixes.write_text(text, encoding='utf-8')
+                fixes_pending = True
+                if stdout_has_error and not stderr_has_error and every_diagnostic_has_a_fix(text):
+                    stdout_has_error = False
+            exported.unlink()
+        elif fix and exported is None and proc.returncode == 0 and stdout_has_error and not stderr_has_error:
             m = re.fullmatch(r'clang-tidy\s+applied\s+([0-9]+)\s+of\s+([0-9]+)\s+(suggested\s+)?fixes[.]?', stderr)
             if m and m[1] == m[2]:
                 stdout_has_error = False
 
         found_error = stdout_has_error or stderr_has_error
         if proc.returncode == 0 and not found_error:
-            if session_file:
+            if session_file and not fixes_pending:
                 record_file_completed(session_file, src_file)
             if not labels_only:
-                print(f'No problems found in {bright(normalize_path(src_file, relative=relative_paths))}.', flush=True)
+                report(f'No problems found in {bright(normalize_path(src_file, relative=relative_paths))}.')
             return
 
         if proc.returncode != 0:
@@ -373,11 +540,11 @@ def worker(
             STOP.set()
         msg = format_problems(src_file, stdout, stderr, proc.returncode, labels_only, werror, relative_paths)
         if msg:
-            print(msg, flush=True)
+            report(msg)
 
     except Exception as exc:
         STOP.set()
-        print(rf'[{type(exc).__name__}] {exc}')
+        report(rf'[{type(exc).__name__}] {exc}')
         FATAL_ERROR.set()
         raise
 
@@ -388,7 +555,7 @@ def make_boolean_optional_arg(parser: argparse.ArgumentParser, name: str, defaul
     action.help = help
 
 
-def main_impl():
+def main_impl(exit_stack: contextlib.ExitStack):
     parser = argparse.ArgumentParser(
         description=r'clang-tidy runner for C and C++ projects.',
         epilog=rf'v{VERSION_STRING} - github.com/marzer/clang-tidier',
@@ -422,6 +589,7 @@ def main_impl():
     make_boolean_optional_arg(
         parser, r'external', default=False, help=r'include sources from external/system locations.'
     )
+    make_boolean_optional_arg(parser, r'gitignore', default=True, help=r'skip sources that git ignores.')
     make_boolean_optional_arg(
         parser, r'pch', default=False, help=r'include build-system-generated precompiled header sources.'
     )
@@ -510,11 +678,8 @@ def main_impl():
                 if re.search(exclude_pattern, str(file)):
                     excluded = True
                     break
-        if not excluded and not args.pch:
-            for exclude_pattern in (r'[/\\]cmake[_-]pch[.]h(?:xx|pp|\+\+|h)?[.]c(?:xx|pp|\+\+|c)?$',):
-                if re.search(exclude_pattern, str(file)):
-                    excluded = True
-                    break
+        if not excluded and not args.pch and CMAKE_PCH_SOURCE.search(str(file)):
+            excluded = True
         if excluded:
             continue
         # check if the file exists
@@ -601,6 +766,9 @@ def main_impl():
     if STOP.is_set():
         return 0
 
+    # workers that each fix a header they share write over one another
+    apply_replacements_exe = find_apply_replacements(clang_tidy_version) if args.fix else None
+
     # plugins:
     plugins = []
     if True:
@@ -667,7 +835,10 @@ def main_impl():
         plugins = [[str(p), p.stat().st_mtime_ns] for p in plugins]
 
     # detect git + filter out gitignored files
-    if find_upwards(".git", files=True, directories=True, start_dir=args.compile_db_path.parent) is not None:
+    if (
+        args.gitignore
+        and find_upwards(".git", files=True, directories=True, start_dir=args.compile_db_path.parent) is not None
+    ):
         if shutil.which('git') is not None:
             ignored_sources = set()
             ignored_dirs = set()
@@ -692,7 +863,7 @@ def main_impl():
                     else:
                         ok_dirs.add(dir)
                 # now check file
-                if not in_ignored_dir and (
+                if in_ignored_dir or (
                     subprocess.run(
                         ['git', 'check-ignore', '--quiet', str(source)],
                         capture_output=True,
@@ -716,19 +887,11 @@ def main_impl():
 
     # prune compile db and write temp copy
     prune_compile_db_to_match_sources()
-    compile_db_id = misk.sha1(str(args.compile_db_path.resolve()))
-    compile_db_tmp_path = paths.TEMP / 'compile_db' / rf'{compile_db_id}' / 'compile_commands.json'
-    compile_db_tmp_path.parent.mkdir(parents=True, exist_ok=True)
+    scratch = exit_stack.enter_context(scratch_directory())
+    unhide_cmake_pch_headers(compile_db, scratch)
+    compile_db_tmp_path = scratch / 'compile_commands.json'
     with open(compile_db_tmp_path, encoding='utf-8', mode='w') as f:
         json.dump(compile_db, f, indent="\t")
-
-    def delete_temp_compile_db():
-        nonlocal compile_db_tmp_path
-        try:
-            misk.delete_file(compile_db_tmp_path)
-            misk.delete_directory(compile_db_tmp_path.parent)
-        except Exception:
-            pass
 
     if invalid_pchs and args.pch:
         print(
@@ -736,7 +899,7 @@ def main_impl():
         )
 
     # session
-    session_id = compile_db_id
+    session_id = misk.sha1(str(args.compile_db_path.resolve()))
     session_file = paths.TEMP / rf'session_{session_id}.json'
     session = None
     if args.session:
@@ -877,31 +1040,28 @@ def main_impl():
         sources = [s for s in sources if s not in completed_sources]
         if not sources:
             print("No work to do.")
-            delete_temp_compile_db()
             return 0
-    else:
-        try:
-            session_file.unlink()
-        except OSError:
-            pass
     if STOP.is_set():
-        delete_temp_compile_db()
         return 0
 
     # run clang-tidy on each file
     global FATAL_ERROR
     global PROBLEMATIC_FILE_COUNT
     global SESSION_FILE_LOCK
+    global OUTPUT_LOCK
     FATAL_ERROR = context.Event()
     PROBLEMATIC_FILE_COUNT = context.Value('i', 0)
     SESSION_FILE_LOCK = context.Lock()
+    OUTPUT_LOCK = context.Lock()
     if not args.labels_only:
         print(rf'Running {bright(clang_tidy_label)} on {len(sources)} file{"s" if len(sources) > 1 else ""}')
+    fixes = scratch / 'fixes'
+    fixes.mkdir()
     with futures.ProcessPoolExecutor(
         max_workers=worker_count(args.threads, len(sources)),
         mp_context=context,
         initializer=initialize_worker,
-        initargs=(STOP, FATAL_ERROR, PROBLEMATIC_FILE_COUNT, SESSION_FILE_LOCK),
+        initargs=(STOP, FATAL_ERROR, PROBLEMATIC_FILE_COUNT, SESSION_FILE_LOCK, OUTPUT_LOCK),
     ) as executor:
         with sigint_blocked():
             jobs = [
@@ -917,8 +1077,9 @@ def main_impl():
                     args.relative_paths,
                     args.fix,
                     plugins,
+                    fixes / f'{i}.yaml' if apply_replacements_exe is not None else None,
                 )
-                for f in sources
+                for i, f in enumerate(sources)
             ]
         for future in futures.as_completed(jobs):
             if STOP.is_set():
@@ -930,11 +1091,21 @@ def main_impl():
                 STOP.set()
                 executor.shutdown(wait=False, cancel_futures=True)
                 FATAL_ERROR.set()
-                delete_temp_compile_db()
                 raise
 
+    if apply_replacements_exe is not None and any(fixes.glob('*.yaml')):
+        proc = subprocess.run(
+            [apply_replacements_exe, str(fixes)],
+            cwd=str(Path.cwd()),
+            encoding='utf-8',
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            output = clean_clang_tidy_output(f'{proc.stdout}\n{proc.stderr}')
+            return rf"{bright(apply_replacements_exe)} could not apply the fixes{(':' + NEWLINE + output) if output else ''}"
+
     if FATAL_ERROR.is_set():
-        delete_temp_compile_db()
         return r'An error occurred.'
 
     with PROBLEMATIC_FILE_COUNT.get_lock():
@@ -942,10 +1113,8 @@ def main_impl():
             if not args.labels_only:
                 count = int(PROBLEMATIC_FILE_COUNT.value)
                 print(rf'{bright(clang_tidy_label)} found problems in {count} file{"" if count == 1 else "s"}.')
-            delete_temp_compile_db()
             return 1
 
-    delete_temp_compile_db()
     return 0
 
 
@@ -954,7 +1123,8 @@ def main():
     colorama.init()
     result = None
     try:
-        result = main_impl()
+        with contextlib.ExitStack() as exit_stack:
+            result = main_impl(exit_stack)
         if result is None:
             sys.exit(0)
         elif isinstance(result, int):

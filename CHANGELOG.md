@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.13.0 - 2026-12-17
+
+- added `--gitignore`, `--no-gitignore`
+- fixed sources in a directory that git ignores being checked
+- fixed concurrent runs over one compilation database deleting each other's working copy of it
+- fixed findings in headers reached through a CMake precompiled header being suppressed
+- fixed a CMake precompiled header at a path containing a space not being dropped
+- fixed `--no-session` deleting the saved session for its compilation database
+- fixed `--fix` corrupting headers shared between sources (when `clang-apply-replacements` is available)
+- fixed `--fix` counting a file as clean when one of its warnings had no fix
+- fixed clang-tidy 19.1.0 to 20.1.2 ignoring the header filters set in `.clang-tidy`
+- fixed output from files checked in parallel being interleaved
+
 ## v0.12.0 - 2026-10-15
 
 - fixed clang-tidier failing on Windows, macOS and Python 3.14, where worker processes are not forked

@@ -17,8 +17,9 @@ pip3 install clang-tidier
 ```
 usage: clang-tidier [-h] [--version] [--include <regex> [<regex> ...]] [--exclude <regex> [<regex> ...]] [--werror]
                     [--threads <num>] [--batch num/denom] [--session | --no-session]
-                    [--relative-paths | --no-relative-paths] [--external | --no-external] [--pch | --no-pch]
-                    [--fix | --no-fix] [--plugins <path...> [<path...> ...]]
+                    [--relative-paths | --no-relative-paths] [--external | --no-external]
+                    [--gitignore | --no-gitignore] [--pch | --no-pch] [--fix | --no-fix]
+                    [--plugins <path...> [<path...> ...]]
                     [compile_db_path]
 
 clang-tidy runner for C and C++ projects.
@@ -42,6 +43,8 @@ options:
                         show paths as relative to CWD where possible.
   --external, --no-external
                         include sources from external/system locations.
+  --gitignore, --no-gitignore
+                        skip sources that git ignores.
   --pch, --no-pch       include build-system-generated precompiled header sources.
   --fix, --no-fix       attempt to apply clang-tidy fixes where possible.
   --plugins <path...> [<path...> ...]
