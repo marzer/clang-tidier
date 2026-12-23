@@ -1,13 +1,13 @@
-#!/usr/bin/env python3
 # This file is a part of marzer/clang-tidier and is subject to the terms of the MIT license.
 # Copyright (c) Mark Gillard <mark.gillard@outlook.com.au>
 # See https://github.com/marzer/clang-tidier/blob/main/LICENSE.txt for the full license text.
 # SPDX-License-Identifier: MIT
 
-import multiprocessing
+import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import time
 from pathlib import Path
@@ -15,6 +15,8 @@ from typing import Optional
 
 import pytest
 from conftest import FIXTURES, REPO, write_compile_db
+
+from clang_tidier import paths
 
 CLEAN = r'[/\\]clean[.]cpp$'
 VIOLATION = r'[/\\]violation[.]cpp$'
@@ -43,6 +45,17 @@ def test_help_for_boolean_options_is_the_same_on_every_python_version(run_cli):
     assert result.returncode == 0, output(result)
     assert '(default: True)' not in result.stdout
     assert '(default: False)' not in result.stdout
+
+
+def test_the_usage_in_the_readme_matches_the_help(run_cli):
+    result = run_cli('--help', env={'COLUMNS': '120'})
+    assert result.returncode == 0, output(result)
+    # the line breaks and one heading depend on the python version
+    actual = result.stdout.replace('__main__.py', 'clang-tidier').replace('optional arguments:', 'options:').split()
+    readme = (REPO / 'README.md').read_text(encoding='utf-8')
+    documented = readme[readme.index('usage: clang-tidier') :].split('```')[0].split()
+    version_line = ['v' + (REPO / 'VERSION').read_text(encoding='utf-8').strip(), '-', 'github.com/marzer/clang-tidier']
+    assert actual == documented + version_line
 
 
 @pytest.mark.parametrize(
@@ -122,29 +135,105 @@ def test_fix_without_clang_apply_replacements_still_applies_the_fixes(clang_tidy
     assert (project / 'violation.cpp').read_text(encoding='utf-8') != original
 
 
-def test_fix_applies_a_fix_to_a_header_two_sources_share_once(clang_tidy, clang_apply_replacements, run_cli, tmp_path):
-    project = tmp_path / 'shared'
-    project.mkdir()
-    (project / '.clang-tidy').write_text(
+@pytest.fixture
+def shared_header_project(tmp_path) -> Path:
+    directory = tmp_path / 'shared'
+    directory.mkdir()
+    (directory / '.clang-tidy').write_text(
         "Checks: '-*,readability-braces-around-statements'\nHeaderFilterRegex: '.*'\n", encoding='utf-8'
     )
-    (project / 'sign.hpp').write_text(
+    (directory / 'sign.hpp').write_text(
         '#pragma once\n\ninline int sign(int value)\n{\n    if (value < 0)\n        return -1;\n    return 1;\n}\n',
         encoding='utf-8',
     )
     for name in ('a', 'b'):
-        (project / f'{name}.cpp').write_text(
+        (directory / f'{name}.cpp').write_text(
             f'#include "sign.hpp"\n\nint {name}(int value)\n{{\n    return sign(value);\n}}\n', encoding='utf-8'
         )
-    write_compile_db(project)
-    original = (project / 'sign.hpp').read_text(encoding='utf-8')
-    result = run_cli(project, '--external', '--no-session', '--fix', '--threads', '2')
+    write_compile_db(directory)
+    return directory
+
+
+def test_fix_applies_a_fix_to_a_header_two_sources_share_once(
+    clang_tidy, clang_apply_replacements, run_cli, shared_header_project
+):
+    header = shared_header_project / 'sign.hpp'
+    original = header.read_text(encoding='utf-8')
+    result = run_cli(shared_header_project, '--external', '--no-session', '--fix', '--threads', '2')
     assert result.returncode == 0, output(result)
-    fixed = (project / 'sign.hpp').read_text(encoding='utf-8')
+    fixed = header.read_text(encoding='utf-8')
     assert fixed.count('{') == original.count('{') + 1
     assert fixed.count('}') == original.count('}') + 1
-    result = run_cli(project, '--external', '--no-session')
+    result = run_cli(shared_header_project, '--external', '--no-session')
     assert result.returncode == 0, output(result)
+
+
+def test_relative_paths_applies_to_headers(clang_tidy, run_cli, shared_header_project):
+    result = run_cli(shared_header_project, '--external', '--relative-paths', cwd=shared_header_project)
+    assert result.returncode == 1, output(result)
+    assert re.search(r'^ *sign[.]hpp:5:[0-9]+: warning:', result.stdout, re.MULTILINE), output(result)
+    assert str(shared_header_project / 'sign.hpp') not in result.stdout
+
+
+@pytest.fixture
+def latin_1_project(tmp_path) -> Path:
+    directory = tmp_path / 'latin_1'
+    directory.mkdir()
+    (directory / '.clang-tidy').write_text("Checks: '-*,readability-simplify-boolean-expr'\n", encoding='utf-8')
+    (directory / 'latin_1.cpp').write_bytes(
+        b"bool is_e_acute(int c)\n{\n    if (c == '\xe9') return true; else return false;\n}\n"
+    )
+    shutil.copy(FIXTURES / 'clean.cpp', directory)
+    write_compile_db(directory)
+    return directory
+
+
+def test_a_finding_that_is_not_utf_8_is_reported(clang_tidy, run_cli, latin_1_project):
+    result = run_cli(latin_1_project, '--external', '--no-session', '--relative-paths', cwd=latin_1_project)
+    assert result.returncode == 1, output(result)
+    assert '[readability-simplify-boolean-expr]' in result.stdout
+    assert files_without_problems(result) == ['clean.cpp']
+
+
+def test_a_finding_that_the_output_encoding_cannot_represent_is_reported(clang_tidy, run_cli, project):
+    source = project / 'violation.cpp'
+    text = source.read_text(encoding='utf-8').replace('if (value < 0)', 'if (value < 0) // \u6f22')
+    source.write_text(text, encoding='utf-8')
+    result = run_cli(project, '--external', '--include', VIOLATION, env={'PYTHONIOENCODING': 'cp1252'})
+    assert result.returncode == 1, output(result)
+    assert 'if (value < 0) // ?' in result.stdout
+    assert '[readability-braces-around-statements]' in result.stdout
+
+
+def test_fix_does_not_change_a_source_whose_fix_is_not_utf_8(
+    clang_tidy, clang_apply_replacements, run_cli, latin_1_project
+):
+    source = latin_1_project / 'latin_1.cpp'
+    original = source.read_bytes()
+    result = run_cli(latin_1_project, '--external', '--fix', '--relative-paths', cwd=latin_1_project)
+    assert result.returncode == 1, output(result)
+    assert 'the fixes for latin_1.cpp were not applied' in result.stdout
+    assert source.read_bytes() == original
+
+
+def test_flags_with_values_do_not_break_the_compile_command(clang_tidy, run_cli, project):
+    flags = ['-Wformat=2', '-Wp,-DX=1', '-Wa,--noexecstack', '-Wl,-z,now', '-fsanitize=address,undefined']
+    write_compile_db(project, flags)
+    result = run_cli(project, '--external', '--no-session', '--include', CLEAN)
+    assert result.returncode == 0, output(result)
+
+
+def test_a_compile_db_with_arguments_is_checked(clang_tidy, run_cli, tmp_path):
+    source = tmp_path / 'define.cpp'
+    source.write_text(r'static_assert(sizeof(TEXT) == sizeof("a \"b\" \\c"), "");' + '\n', encoding='utf-8')
+    (tmp_path / '.clang-tidy').write_text("Checks: '-*,readability-braces-around-statements'\n", encoding='utf-8')
+    arguments = ['c++', '-std=c++17', '-Wformat=2', r'-DTEXT="a \"b\" \\c"', '-c', str(source)]
+    (tmp_path / 'compile_commands.json').write_text(
+        json.dumps([{'directory': str(tmp_path), 'arguments': arguments, 'file': str(source)}]), encoding='utf-8'
+    )
+    result = run_cli(tmp_path, '--external')
+    assert result.returncode == 0, output(result)
+    assert files_without_problems(result) == [str(source)]
 
 
 def test_batch_runs_every_nth_file(clang_tidy, run_cli, project):
@@ -180,7 +269,7 @@ def test_a_resumed_session_skips_files_that_passed(clang_tidy, run_cli, project)
 
 def test_a_run_without_a_session_leaves_the_saved_one_alone(clang_tidy, run_cli, project, tmp_path):
     def saved_sessions() -> dict[str, bytes]:
-        return {p.name: p.read_bytes() for p in (tmp_path / 'clang-tidier').glob('session_*.json')}
+        return {p.name: p.read_bytes() for p in (tmp_path / paths.TEMP.name).glob('session_*.json')}
 
     first = run_cli(project, '--external')
     assert 'Starting session' in first.stdout, output(first)
@@ -210,10 +299,7 @@ def test_compile_db_that_is_not_an_array_is_named_in_the_error(run_cli, tmp_path
     assert 'expected array at root of compile_commands.json; saw dict' in result.stderr
 
 
-def test_gitignore_is_honoured_when_git_is_a_file(clang_tidy, run_cli, project, tmp_path):
-    git = shutil.which('git')
-    if git is None:
-        pytest.skip('git was not found')
+def test_gitignore_is_honoured_when_git_is_a_file(clang_tidy, git, run_cli, project, tmp_path):
     subprocess.run(
         [git, 'init', '--quiet', '--separate-git-dir', str(tmp_path / 'gitdir'), str(project)],
         check=True,
@@ -227,10 +313,7 @@ def test_gitignore_is_honoured_when_git_is_a_file(clang_tidy, run_cli, project, 
     assert 'violation.cpp' not in result.stdout
 
 
-def test_no_gitignore_checks_sources_git_ignores(clang_tidy, run_cli, project):
-    git = shutil.which('git')
-    if git is None:
-        pytest.skip('git was not found')
+def test_no_gitignore_checks_sources_git_ignores(clang_tidy, git, run_cli, project):
     subprocess.run([git, 'init', '--quiet', str(project)], check=True, capture_output=True)
     (project / '.gitignore').write_text('violation.cpp\n', encoding='utf-8')
     result = run_cli(project, '--external', '--no-gitignore', '--relative-paths', cwd=project)
@@ -239,10 +322,7 @@ def test_no_gitignore_checks_sources_git_ignores(clang_tidy, run_cli, project):
     assert 'violation.cpp' in result.stdout
 
 
-def test_sources_in_a_directory_git_ignores_are_skipped(clang_tidy, run_cli, tmp_path):
-    git = shutil.which('git')
-    if git is None:
-        pytest.skip('git was not found')
+def test_sources_in_a_directory_git_ignores_are_skipped(clang_tidy, git, run_cli, tmp_path):
     repo = tmp_path / 'repo'
     generated = repo / 'generated'
     shutil.copytree(FIXTURES, generated)
@@ -255,6 +335,40 @@ def test_sources_in_a_directory_git_ignores_are_skipped(clang_tidy, run_cli, tmp
     checked = run_cli(generated, '--external', '--no-gitignore')
     assert checked.returncode == 1, output(checked)
     assert 'violation.cpp' in checked.stdout
+
+
+def test_gitignore_is_honoured_when_the_build_directory_is_outside_the_repository(
+    clang_tidy, git, run_cli, project, tmp_path
+):
+    subprocess.run([git, 'init', '--quiet', str(project)], check=True, capture_output=True)
+    (project / '.gitignore').write_text('violation.cpp\n', encoding='utf-8')
+    build = tmp_path / 'build'
+    build.mkdir()
+    shutil.move(project / 'compile_commands.json', build)
+    result = run_cli(build, '--external', '--relative-paths', cwd=project)
+    assert result.returncode == 0, output(result)
+    assert files_without_problems(result) == ['clean.cpp']
+    assert 'violation.cpp' not in result.stdout
+
+
+def test_gitignore_with_tracked_files_nested_repositories_and_unusual_names(
+    git, run_cli, tmp_path, stand_in_clang_tidy
+):
+    repo = tmp_path / 'repo'
+    ignored = ['gen/a.cpp', 'gen/deep/b.cpp', 'some dir/\u00e9.tmp.cpp', 'src/#c.tmp.cpp']
+    checked = ['gen/tracked.cpp', 'nested/d.tmp.cpp', 'some dir/\u00e9.cpp', 'src/#c.cpp']
+    for name in ignored + checked:
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo / name).write_text('', encoding='utf-8')
+    for directory in (repo, repo / 'nested'):
+        subprocess.run([git, 'init', '--quiet', str(directory)], check=True, capture_output=True)
+    subprocess.run([git, 'add', '--force', 'gen/tracked.cpp'], cwd=repo, check=True, capture_output=True)
+    (repo / '.gitignore').write_text('gen/\n*.tmp.cpp\n', encoding='utf-8')
+    write_compile_db(repo)
+    tools = stand_in_clang_tidy('exit 0\n')
+    result = run_cli(repo, '--external', '--relative-paths', cwd=repo, env={'PATH': prepend_to_path(tools)})
+    assert result.returncode == 0, output(result)
+    assert files_without_problems(result) == checked
 
 
 def configure(source: Path, build: Path, compiler: Optional[str] = None) -> Path:
@@ -308,48 +422,93 @@ def test_with_pch_the_pch_compiland_checks_the_headers_it_holds(clang_tidy, run_
     assert len(BRACES_IN_SIGN_HPP.findall(result.stdout)) == 2, output(result)
 
 
-@pytest.mark.parametrize('start_method', ['spawn', 'forkserver'])
-def test_runs_when_the_default_start_method_is_not_fork(clang_tidy, run_cli, project, start_method):
-    if start_method not in multiprocessing.get_all_start_methods():
-        pytest.skip(f'{start_method} is not available')
-    code = (
-        'import multiprocessing, sys; '
-        'multiprocessing.set_start_method(sys.argv.pop(1)); '
-        'sys.path.insert(0, sys.argv.pop(1)); '
-        'from clang_tidier.main import main; '
-        'main()'
-    )
-    result = run_cli(project, '--external', entry=['-c', code, start_method, str(REPO / 'src')])
+def test_werror_stops_at_the_first_file_with_a_problem(clang_tidy, run_cli, project):
+    for name in ('a', 'b', 'c'):
+        shutil.copy(project / 'violation.cpp', project / f'{name}.cpp')
+    write_compile_db(project)
+    result = run_cli(project, '--external', '--werror', '--threads', '1')
     assert result.returncode == 1, output(result)
-    assert FOUND_PROBLEMS_IN_ONE_FILE.search(result.stdout)
+    assert result.stdout.count('Problems found in') == 1
+    assert 'error: statement should be inside braces' in result.stdout
 
 
-@pytest.mark.skipif(os.name == 'nt', reason='the stand-in clang-tidy is a shell script')
-def test_a_worker_that_dies_is_reported_once(run_cli, project, tmp_path):
-    fake = tmp_path / 'bin' / 'clang-tidy'
-    fake.parent.mkdir()
-    fake.write_text(
-        '#!/bin/sh\nif [ "$1" = "--version" ]; then\n    echo "LLVM version 18.1.8"\n    exit 0\nfi\nkill -9 $PPID\n',
-        encoding='utf-8',
-    )
-    fake.chmod(0o755)
-    result = run_cli(
-        project, '--external', '--include', CLEAN, env={'PATH': f'{fake.parent}{os.pathsep}{os.environ["PATH"]}'}
-    )
+@pytest.mark.parametrize('args', [['--include', '['], ['--exclude', '['], ['--batch', '3/2']])
+def test_a_mistake_on_the_command_line_is_not_reported_as_a_bug(run_cli, project, args):
+    result = run_cli(project, '--external', *args)
     assert (result.returncode & 0xFF) == 255, output(result)
-    assert output(result).count('terminated abruptly') == 1
+    assert result.stderr.startswith('error:')
+    assert 'internal bug' not in result.stderr
 
 
-@pytest.mark.skipif(os.name == 'nt', reason='the stand-in clang-tidy is a shell script')
-def test_a_run_keeps_its_compile_db_while_another_run_over_it_finishes(start_cli, run_cli, project, tmp_path):
-    fake = tmp_path / 'bin' / 'clang-tidy'
-    fake.parent.mkdir()
-    fake.write_text(
-        '#!/bin/sh\n'
-        'if [ "$1" = "--version" ]; then\n'
-        '    echo "LLVM version 18.1.8"\n'
-        '    exit 0\n'
-        'fi\n'
+def prepend_to_path(directory: Path) -> str:
+    return f'{directory}{os.pathsep}{os.environ["PATH"]}'
+
+
+def wait_for(path: Path, process: subprocess.Popen):
+    deadline = time.monotonic() + 60
+    while not path.exists():
+        assert process.poll() is None, ''.join(process.communicate())
+        assert time.monotonic() < deadline, 'the run never reached clang-tidy'
+        time.sleep(0.05)
+
+
+def test_a_clang_tidy_that_crashes_is_reported_once(run_cli, project, stand_in_clang_tidy):
+    tools = stand_in_clang_tidy('kill -9 $$\n')
+    result = run_cli(project, '--external', '--include', CLEAN, env={'PATH': prepend_to_path(tools)})
+    assert (result.returncode & 0xFF) == 255, output(result)
+    assert output(result).count('exited with code -9') == 1
+
+
+def test_ctrl_c_exits_130(start_cli, project, tmp_path, stand_in_clang_tidy):
+    tools = stand_in_clang_tidy('touch "$STARTED"\nexec sleep 60\n')
+    started = tmp_path / 'started'
+    process = start_cli(project, '--external', env={'PATH': prepend_to_path(tools), 'STARTED': str(started)})
+    wait_for(started, process)
+    # a terminal signals every process in the foreground group
+    os.killpg(process.pid, signal.SIGINT)
+    stdout, stderr = process.communicate(timeout=30)
+    assert process.returncode == 130, f'{stdout}\n{stderr}'
+    assert 'Interrupted' in stdout
+    assert stderr == ''
+    assert list((tmp_path / paths.TEMP.name).glob('run_*')) == []
+
+
+def test_a_run_after_ctrl_c_skips_the_files_that_passed(start_cli, run_cli, project, tmp_path, stand_in_clang_tidy):
+    tools = stand_in_clang_tidy(
+        'case "$*" in *violation.cpp)\n[ -e "$STARTED" ] || { touch "$STARTED"; exec sleep 60; }\nesac\n'
+    )
+    started = tmp_path / 'started'
+    env = {'PATH': prepend_to_path(tools), 'STARTED': str(started)}
+    process = start_cli(project, '--external', '--threads', '1', env=env)
+    assert process.stdout is not None
+    while 'No problems found in' not in process.stdout.readline():
+        assert process.poll() is None
+    wait_for(started, process)
+    os.killpg(process.pid, signal.SIGINT)
+    assert process.wait(timeout=30) == 130
+    resumed = run_cli(project, '--external', env=env)
+    assert resumed.returncode == 0, output(resumed)
+    assert 'Resuming session' in resumed.stdout
+    assert files_without_problems(resumed) == [str(project / 'violation.cpp')]
+
+
+def test_fix_without_clang_apply_replacements_runs_one_file_at_a_time(run_cli, project, tmp_path, stand_in_clang_tidy):
+    tools = stand_in_clang_tidy(
+        'PATH=/usr/bin:/bin\nmkdir "$RUNNING" || touch "$OVERLAP"\nsleep 0.5\nrmdir "$RUNNING" || true\n'
+    )
+    overlap = tmp_path / 'overlap'
+    env = {'PATH': str(tools), 'RUNNING': str(tmp_path / 'running'), 'OVERLAP': str(overlap)}
+    result = run_cli(project, '--external', '--fix', '--threads', '2', env=env)
+    assert result.returncode == 0, output(result)
+    assert RUNNING_TWO_FILES.search(result.stdout)
+    assert 'could not detect clang-apply-replacements' in result.stdout
+    assert not overlap.exists()
+
+
+def test_a_run_keeps_its_compile_db_while_another_run_over_it_finishes(
+    start_cli, run_cli, project, tmp_path, stand_in_clang_tidy
+):
+    tools = stand_in_clang_tidy(
         'for arg in "$@"; do\n'
         '    case "$arg" in -p=*) db="${arg#-p=}/compile_commands.json" ;; esac\n'
         '    source="$arg"\n'
@@ -360,20 +519,14 @@ def test_a_run_keeps_its_compile_db_while_another_run_over_it_finishes(start_cli
         '        while [ ! -e "$RELEASE" ]; do sleep 0.05; done\n'
         '        ;;\n'
         'esac\n'
-        'grep -F -q "$source" "$db" 2>/dev/null || echo "$source:1:1: error: no compile command for this file"\n',
-        encoding='utf-8',
+        'grep -F -q "$source" "$db" 2>/dev/null || echo "$source:1:1: error: no compile command for this file"\n'
     )
-    fake.chmod(0o755)
     held = tmp_path / 'held'
     release = tmp_path / 'release'
-    env = {'PATH': f'{fake.parent}{os.pathsep}{os.environ["PATH"]}', 'HELD': str(held), 'RELEASE': str(release)}
+    env = {'PATH': prepend_to_path(tools), 'HELD': str(held), 'RELEASE': str(release)}
     first = start_cli(project, '--external', '--no-session', '--include', CLEAN, env=env)
     try:
-        deadline = time.monotonic() + 60
-        while not held.exists():
-            assert first.poll() is None, ''.join(first.communicate())
-            assert time.monotonic() < deadline, 'the first run never reached clang-tidy'
-            time.sleep(0.05)
+        wait_for(held, first)
         second = run_cli(project, '--external', '--no-session', '--include', VIOLATION, env=env)
         assert second.returncode == 0, output(second)
     finally:
@@ -382,4 +535,4 @@ def test_a_run_keeps_its_compile_db_while_another_run_over_it_finishes(start_cli
     result = subprocess.CompletedProcess(first.args, first.returncode, stdout, stderr)
     assert result.returncode == 0, output(result)
     assert files_without_problems(result) == [str((project / 'clean.cpp').resolve())]
-    assert list((tmp_path / 'clang-tidier').glob('run_*')) == []
+    assert list((tmp_path / paths.TEMP.name).glob('run_*')) == []

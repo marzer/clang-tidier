@@ -41,7 +41,8 @@ well under a second.
 
 The CLI tests in [tests/test_cli.py] run clang-tidier in a subprocess. Most of them work on a copy of tests/fixtures in
 a temporary directory, so `--fix` can't touch the repository. They need clang-tidy on your PATH, either as `clang-tidy`
-or as a versioned `clang-tidy-N`. One test also needs git. A test is skipped when clang-tidy or git is missing.
+or as a versioned `clang-tidy-N`. Some tests also need git. A test is skipped when clang-tidy or git is missing. Tests
+that replace clang-tidy with a shell script are skipped on Windows.
 
 Some tests configure tests/test_project or tests/test_pch_project with cmake, so they need cmake, a C++ compiler, and
 make or Ninja. They are skipped when cmake is missing. On Windows they are also skipped unless CMAKE_GENERATOR is set to
@@ -49,7 +50,9 @@ a Ninja or Makefile generator; to run them there, set CMAKE_GENERATOR to Ninja i
 tests/test_pch_project tests run once with g++ and once with clang++, and skip a compiler that is not on PATH. Otherwise
 a missing compiler or build tool makes them fail.
 
-CI runs the whole suite on Python 3.9 to 3.13 against clang-tidy 18, and on Python 3.13 against clang-tidy 14 and 20.
+CI runs the whole suite on Python 3.9 to 3.14 on Linux, and on Python 3.14 on Windows and macOS. These jobs use the
+clang-tidy in the runner image. Two more Linux jobs use clang-tidy 14 and 20. The cmake tests are skipped on Windows.
+
 The checks in the .clang-tidy files under tests behave the same way in all of those versions. The test sources include
 no standard headers, so the results don't depend on the toolchain. Keep both true when adding fixtures.
 

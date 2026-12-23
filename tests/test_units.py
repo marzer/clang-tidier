@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # This file is a part of marzer/clang-tidier and is subject to the terms of the MIT license.
 # Copyright (c) Mark Gillard <mark.gillard@outlook.com.au>
 # See https://github.com/marzer/clang-tidier/blob/main/LICENSE.txt for the full license text.
@@ -8,36 +7,46 @@ import importlib
 import json
 import os
 import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
 
-from clang_tidier.colour import bright
-from clang_tidier.main import (
+from clang_tidier import paths, utils
+from clang_tidier.checker import format_problems
+from clang_tidier.clang_tidy import (
     clean_clang_tidy_output,
-    drop_note_fixes,
-    every_diagnostic_has_a_fix,
-    filter_sources,
-    find_compile_db,
-    find_upwards,
-    format_problems,
     header_filter_args,
     make_clang_tidy_command,
     misreads_header_filters,
-    normalize_path,
-    parse_batch,
     parse_clang_tidy_version,
-    record_file_completed,
-    sanitise_compile_command,
-    scratch_directory,
-    split_plugin_paths,
-    unhide_cmake_pch_headers,
-    worker_count,
 )
+from clang_tidier.colour import bright
+from clang_tidier.compile_db import (
+    filter_sources,
+    find_compile_db,
+    join_arguments,
+    read_compile_db,
+    sanitise_compile_command,
+    unhide_cmake_pch_headers,
+    usable_entries,
+)
+from clang_tidier.fixes import applied_every_fix, drop_note_fixes, every_diagnostic_has_a_fix, has_truncated_fix
+from clang_tidier.git import without_ignored
+from clang_tidier.plugins import plugins_from_command_line, plugins_from_environment, split_plugin_paths
+from clang_tidier.runner import Runner, worker_count
+from clang_tidier.session import SAVE_INTERVAL, Session
+from clang_tidier.utils import FatalError, find_upwards, normalize_path, scratch_directory
 from clang_tidier.version import VERSION, VERSION_STRING
 
-cli = importlib.import_module('clang_tidier.main')
+# the package exports a function that is also called main
+parse_batch = importlib.import_module('clang_tidier.main').parse_batch
 
 
 def test_version_is_three_part_tuple_matching_string():
@@ -228,6 +237,84 @@ def test_a_file_counts_as_fixed_only_when_every_diagnostic_carries_its_own_fix()
     assert not every_diagnostic_has_a_fix(drop_note_fixes(exported_fixes(UNFIXABLE_DIAGNOSTIC, FIXABLE_DIAGNOSTIC)))
 
 
+def test_a_replacement_cut_short_at_a_byte_that_is_not_utf_8_is_detected():
+    truncated = FIXABLE_DIAGNOSTIC.replace("ReplacementText: ' {'", 'ReplacementText: "return v == \'\ufffd"')
+    assert has_truncated_fix(exported_fixes(FIXABLE_DIAGNOSTIC, truncated))
+    assert not has_truncated_fix(exported_fixes(FIXABLE_DIAGNOSTIC))
+    assert not has_truncated_fix(exported_fixes(FIXABLE_DIAGNOSTIC.replace('statement', '\ufffd')))
+
+
+@pytest.mark.parametrize(
+    'output,expected',
+    [
+        ('clang-tidy applied 2 of 2 suggested fixes.', True),
+        ('clang-tidy applied 1 of 2 suggested fixes.', False),
+        ('', False),
+    ],
+)
+def test_applied_every_fix_compares_both_counts(output, expected):
+    assert applied_every_fix(output) == expected
+
+
+SLEEP = [sys.executable, '-c', 'import time; time.sleep(30)']
+
+
+def test_runner_handles_the_result_of_every_job_on_the_calling_thread():
+    results = []
+    threads = set()
+
+    def handle(result):
+        results.append(result)
+        threads.add(threading.get_ident())
+
+    Runner().for_each(lambda item: item * 2, range(100), 8, handle)
+    assert sorted(results) == [i * 2 for i in range(100)]
+    assert threads == {threading.get_ident()}
+
+
+def test_runner_starts_no_more_jobs_after_stop():
+    runner = Runner()
+    results = []
+
+    def job(item):
+        if item == 2:
+            runner.stop()
+        return item
+
+    runner.for_each(job, range(10), 1, results.append)
+    assert results == [0, 1, 2]
+
+
+def test_runner_raises_the_exception_of_a_job_and_ends_the_other_processes():
+    runner = Runner()
+
+    def job(command):
+        if command is None:
+            time.sleep(0.5)
+            raise KeyError('job')
+        return runner.run(command)
+
+    start = time.monotonic()
+    with pytest.raises(KeyError, match='job'):
+        runner.for_each(job, [SLEEP, None, SLEEP, SLEEP], 2, lambda _: None)
+    assert time.monotonic() - start < 20
+
+
+def test_runner_ends_a_process_that_starts_after_terminate():
+    runner = Runner()
+    runner.terminate()
+    start = time.monotonic()
+    assert runner.run(SLEEP).returncode != 0
+    assert time.monotonic() - start < 20
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='sends a posix signal')
+def test_runner_is_interrupted_when_ctrl_c_ends_a_process():
+    code = 'import os, signal; signal.signal(signal.SIGINT, signal.SIG_DFL); os.kill(os.getpid(), signal.SIGINT)'
+    with pytest.raises(KeyboardInterrupt):
+        Runner().run([sys.executable, '-c', code])
+
+
 @pytest.mark.parametrize(
     'text,expected',
     [
@@ -260,7 +347,7 @@ def test_parse_batch_accepts(text, expected):
     ],
 )
 def test_parse_batch_rejects(text, message):
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(FatalError, match=message):
         parse_batch(text)
 
 
@@ -272,6 +359,76 @@ def test_sanitise_compile_command_strips_flags_clang_tidy_chokes_on():
     assert command.split() == ['g++', '-I/inc', '-DFOO=1', '-std=c++17', '-o', 'a.o', '-c', 'a.cpp']
     assert command == command.strip()
     assert dropped_pch is None
+
+
+@pytest.mark.parametrize(
+    'flag',
+    [
+        '-Wformat=2',
+        '-Werror=format=2',
+        '-Wno-error=frame-larger-than=1024',
+        '-Wl,-rpath,/opt/lib',
+        '-Wl,-rpath,"/opt/some lib"',
+        '-Wp,-MD,a.d',
+        '-Wp,-MMD,a.d',
+        '-fsanitize=address,undefined',
+        '-fsanitize-recover=all',
+        '-ftime-trace=/tmp/trace.json',
+        '-fpch-instantiate-templates',
+        '-gdwarf-4',
+    ],
+)
+def test_sanitise_compile_command_strips_all_of_a_flag(flag):
+    command, _ = sanitise_compile_command(f'g++ {flag} -c a.cpp {flag}')
+    assert command.split() == ['g++', '-c', 'a.cpp']
+
+
+@pytest.mark.parametrize('flag', ['-Wp,-D_FORTIFY_SOURCE=3', '-Wa,--noexecstack', '-std=c++17', '-stdlib=libc++'])
+def test_sanitise_compile_command_does_not_strip_flags_clang_tidy_accepts(flag):
+    command, _ = sanitise_compile_command(f'g++ {flag} -c a.cpp')
+    assert command.split() == ['g++', flag, '-c', 'a.cpp']
+
+
+ARGUMENTS = ['c++', '-DTEXT="a b"', r'-DPATH=C:\dir', "-DCHAR='x'", '-I/some dir', '', '-c', 'a.cpp']
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='windows quotes arguments differently')
+def test_join_arguments_quotes_arguments_for_a_posix_shell():
+    assert shlex.split(join_arguments(ARGUMENTS)) == ARGUMENTS
+
+
+def test_join_arguments_quotes_arguments_for_windows(monkeypatch):
+    monkeypatch.setattr(utils, 'IS_WINDOWS', True)
+    assert join_arguments(['cl.exe', r'/IC:\some dir', r'/IC:\dir']) == r'cl.exe "/IC:\some dir" /IC:\dir'
+
+
+@pytest.fixture
+def source(tmp_path) -> Path:
+    path = (tmp_path / 'a.cpp').resolve()
+    path.write_text('', encoding='utf-8')
+    return path
+
+
+@pytest.mark.parametrize('command', [{}, {'command': 'c++ -DUNUSED -c a.cpp'}], ids=['alone', 'with_a_command'])
+def test_usable_entries_replaces_arguments_with_a_sanitised_command(source, command):
+    entry = {'directory': str(source.parent), 'file': 'a.cpp', 'arguments': ['c++', '-Wall', '-c', 'a.cpp'], **command}
+    [usable], _ = usable_entries([entry], external=True)
+    assert usable.pop('command').split() == ['c++', '-c', 'a.cpp']
+    assert usable == {'directory': str(source.parent), 'file': str(source)}
+
+
+def test_usable_entries_drops_a_cmake_pch_from_arguments(source):
+    pch = '/build dir/CMakeFiles/x.dir/cmake_pch.hxx.pch'
+    arguments = ['clang++', '-Xclang', '-include-pch', '-Xclang', pch, '-c', 'a.cpp']
+    [usable], dropped_pchs = usable_entries([{'file': str(source), 'arguments': arguments}], external=True)
+    assert usable['command'].split() == ['clang++', '-c', 'a.cpp']
+    assert dropped_pchs == {Path(pch)}
+
+
+@pytest.mark.parametrize('entry', [{}, {'arguments': []}, {'arguments': 'c++ -c a.cpp'}])
+def test_usable_entries_rejects_an_entry_without_a_command(source, entry):
+    with pytest.raises(FatalError, match='to have key'):
+        usable_entries([{'file': str(source), **entry}], external=True)
 
 
 def test_sanitise_compile_command_drops_a_cmake_pch_by_default():
@@ -371,7 +528,7 @@ def test_unhide_cmake_pch_headers_copies_a_header_once_for_every_unit_including_
 
 
 def test_each_scratch_directory_is_new_and_is_deleted_on_leaving_it(tmp_path, monkeypatch):
-    monkeypatch.setattr(cli.paths, 'TEMP', tmp_path / 'clang-tidier')
+    monkeypatch.setattr(paths, 'TEMP', tmp_path / 'clang-tidier')
     with scratch_directory() as first, scratch_directory() as second:
         assert first != second
         (first / 'compile_commands.json').write_text('[]', encoding='utf-8')
@@ -380,6 +537,60 @@ def test_each_scratch_directory_is_new_and_is_deleted_on_leaving_it(tmp_path, mo
     with pytest.raises(KeyError), scratch_directory() as third:
         raise KeyError
     assert not third.exists()
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='the temp directory of windows belongs to one user')
+def test_the_temp_directory_is_private_to_one_user(tmp_path, monkeypatch):
+    assert paths.TEMP.name == f'clang-tidier-{os.getuid()}'
+    monkeypatch.setattr(paths, 'TEMP', tmp_path / paths.TEMP.name)
+    with scratch_directory():
+        assert stat.S_IMODE(paths.TEMP.stat().st_mode) == 0o700
+
+
+def test_a_temp_directory_that_cannot_be_created_is_a_fatal_error(tmp_path, monkeypatch):
+    monkeypatch.setattr(paths, 'TEMP', tmp_path / 'clang-tidier')
+    paths.TEMP.write_bytes(b'')
+    with pytest.raises(FatalError, match='could not create a directory in'), scratch_directory():
+        pass
+
+
+@pytest.fixture
+def two_repositories(tmp_path) -> Path:
+    for name in ('one', 'two'):
+        (tmp_path / name / '.git').mkdir(parents=True)
+    return tmp_path.resolve()
+
+
+def test_gitignore_is_skipped_with_a_warning_when_git_is_missing(two_repositories, monkeypatch, capsys):
+    monkeypatch.setattr(shutil, 'which', lambda name: None)
+    sources = [two_repositories / 'one' / 'a.cpp']
+    assert without_ignored(sources) == sources
+    assert '.gitignore rules will not be respected' in capsys.readouterr().out
+
+
+def test_git_runs_once_for_each_repository(two_repositories, monkeypatch):
+    repositories = []
+
+    def run(command, cwd, input, **_):
+        repositories.append(cwd)
+        ignored = [path + b'\0' for path in input.split(b'\0') if path.endswith(b'ignored.cpp')]
+        return subprocess.CompletedProcess(command, 0 if ignored else 1, b''.join(ignored), b'')
+
+    monkeypatch.setattr(shutil, 'which', lambda name: name)
+    monkeypatch.setattr(subprocess, 'run', run)
+    one, two = two_repositories / 'one', two_repositories / 'two'
+    checked = [one / 'a.cpp', one / 'x' / 'b.cpp', one / 'y' / 'c.cpp', two / 'd.cpp', two_repositories / 'ignored.cpp']
+    assert without_ignored([one / 'x' / 'ignored.cpp', *checked]) == checked
+    assert repositories == [one, two]
+
+
+def test_a_source_that_git_cannot_check_is_not_ignored(two_repositories, monkeypatch, capsys):
+    a, b = (two_repositories / 'one' / name for name in ('a.cpp', 'b.cpp'))
+    failure = subprocess.CompletedProcess([], 128, os.fsencode(a) + b'\0', b'fatal: some reason\n')
+    monkeypatch.setattr(shutil, 'which', lambda name: name)
+    monkeypatch.setattr(subprocess, 'run', lambda *_, **__: failure)
+    assert without_ignored([a, b]) == [b]
+    assert 'fatal: some reason' in capsys.readouterr().out
 
 
 SOURCES = [Path('/src/a.cpp'), Path('/src/b.cpp'), Path('/src/sub/c.cpp')]
@@ -403,13 +614,13 @@ def test_filter_sources_exclude_wins_over_include():
 
 
 def test_split_plugin_paths_accepts_semicolons_and_colons_on_posix(monkeypatch):
-    monkeypatch.setattr(cli, 'IS_WINDOWS', False)
+    monkeypatch.setattr(utils, 'IS_WINDOWS', False)
     assert split_plugin_paths(' /a/one.so ;/b/two.so:: /c/three.so ;') == ['/a/one.so', '/b/two.so', '/c/three.so']
     assert split_plugin_paths('') == []
 
 
 def test_split_plugin_paths_keeps_drive_colons_on_windows(monkeypatch):
-    monkeypatch.setattr(cli, 'IS_WINDOWS', True)
+    monkeypatch.setattr(utils, 'IS_WINDOWS', True)
     assert split_plugin_paths(r'C:\p\one.dll;;D:\p\two.dll; ') == [r'C:\p\one.dll', r'D:\p\two.dll']
 
 
@@ -480,33 +691,145 @@ def test_normalize_path_can_be_relative(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def session_lock(monkeypatch):
-    monkeypatch.setattr(cli, 'SESSION_FILE_LOCK', threading.Lock())
+def session_sources(tmp_path, monkeypatch) -> list[Path]:
+    monkeypatch.setattr(paths, 'TEMP', tmp_path / 'temp')
+    (tmp_path / 'temp').mkdir()
+    sources = [tmp_path / name for name in ('a.cpp', 'b.cpp')]
+    for source in sources:
+        source.write_text('', encoding='utf-8')
+    return sources
 
 
-@pytest.mark.usefixtures('session_lock')
-@pytest.mark.parametrize('initial', [None, '', ' \n'])
-def test_record_file_completed_starts_a_session_when_the_file_is_missing_or_empty(tmp_path, initial):
-    session_file = tmp_path / 'session.json'
-    if initial is not None:
-        session_file.write_text(initial, encoding='utf-8')
-    record_file_completed(session_file, tmp_path / 'a.cpp')
-    session = json.loads(session_file.read_text(encoding='utf-8'))
-    assert session == {'sources': {str(tmp_path / 'a.cpp'): {'completed': True}}}
+def open_session(sources: list[Path], **fingerprint) -> Session:
+    return Session(sources[0].parent / 'compile_commands.json', fingerprint, sources, scratch=paths.TEMP)
 
 
-@pytest.mark.usefixtures('session_lock')
-def test_record_file_completed_keeps_the_rest_of_the_session(tmp_path):
-    session_file = tmp_path / 'session.json'
-    a = str(tmp_path / 'a.cpp')
-    b = str(tmp_path / 'b.cpp')
-    session_file.write_text(
-        json.dumps({'id': 'x', 'sources': {a: {'completed': False, 'modified': 1}, b: {'completed': False}}}),
-        encoding='utf-8',
-    )
-    record_file_completed(session_file, tmp_path / 'a.cpp')
-    session = json.loads(session_file.read_text(encoding='utf-8'))
-    assert session == {'id': 'x', 'sources': {a: {'completed': True, 'modified': 1}, b: {'completed': False}}}
+def finish(session: Session, *passed: Path):
+    for source in passed:
+        session.record_passed(source)
+    session.save()
+
+
+def session_file() -> Path:
+    (file,) = paths.TEMP.glob('session_*.json')
+    return file
+
+
+def test_a_session_is_saved_at_most_once_in_each_interval(session_sources, monkeypatch):
+    now = 100.0
+    monkeypatch.setattr(time, 'monotonic', lambda: now)
+
+    def saved() -> list[str]:
+        return list(json.loads(session_file().read_text(encoding='utf-8'))['passed'])
+
+    session = open_session(session_sources)
+    a, b = session_sources
+    session.record_passed(a)
+    assert saved() == []
+    now += SAVE_INTERVAL
+    session.record_passed(b)
+    assert saved() == [str(a), str(b)]
+
+
+def test_a_new_session_checks_every_source(session_sources):
+    session = open_session(session_sources)
+    assert session.description.startswith('Starting session')
+    assert session.remaining == session_sources
+
+
+def test_a_resumed_session_skips_sources_that_passed(session_sources):
+    a, b = session_sources
+    finish(open_session(session_sources), a)
+    session = open_session(session_sources)
+    assert session.description.startswith('Resuming session')
+    assert session.remaining == [b]
+
+
+def test_a_resumed_session_checks_a_source_that_changed_after_it_passed(session_sources):
+    a, b = session_sources
+    session = open_session(session_sources)
+    finish(session, a, b)
+    os.utime(a, ns=(1, 1))
+    assert open_session(session_sources).remaining == [a]
+
+
+def test_a_session_restarts_when_every_source_passed(session_sources):
+    finish(open_session(session_sources), *session_sources)
+    session = open_session(session_sources)
+    assert session.description.startswith('Restarting session')
+    assert session.remaining == session_sources
+
+
+def test_a_session_restarts_when_its_fingerprint_changes(session_sources):
+    finish(open_session(session_sources, plugins=['x'], hash='1'), session_sources[0])
+    session = open_session(session_sources, plugins=['x'], hash='2')
+    assert 'restarted because hash changed' in session.description
+    assert session.remaining == session_sources
+
+
+@pytest.mark.parametrize('content', ['', '{', '[]', '{}'])
+def test_a_session_file_without_a_session_is_replaced(session_sources, content):
+    finish(open_session(session_sources), session_sources[0])
+    session_file().write_text(content, encoding='utf-8')
+    assert open_session(session_sources).remaining == session_sources
+    finish(open_session(session_sources), session_sources[0])
+    assert open_session(session_sources).remaining == session_sources[1:]
+
+
+def test_a_session_file_deleted_during_a_run_is_written_again(session_sources):
+    session = open_session(session_sources)
+    session_file().unlink()
+    finish(session, session_sources[0])
+    assert open_session(session_sources).remaining == session_sources[1:]
+
+
+@pytest.mark.parametrize(
+    'content,message',
+    [
+        ('[{,}]', 'could not read'),
+        ('{}', 'expected array'),
+        ('[1]', 'as JSON object; saw int'),
+        ('[{"command": "c++ -c a.cpp"}]', 'to have key'),
+    ],
+)
+def test_read_compile_db_rejects(tmp_path, content, message):
+    compile_db = tmp_path / 'compile_commands.json'
+    compile_db.write_text(content, encoding='utf-8')
+    with pytest.raises(FatalError, match=message):
+        read_compile_db(compile_db)
+
+
+def test_read_compile_db_removes_duplicates_and_preserves_the_order(tmp_path):
+    a = {'file': 'a.cpp', 'arguments': ['c++', 'a.cpp']}
+    b = {'file': 'b.cpp', 'arguments': ['c++', 'b.cpp']}
+    a_with_define = {'file': 'a.cpp', 'arguments': ['c++', '-DX', 'a.cpp']}
+    compile_db = tmp_path / 'compile_commands.json'
+    compile_db.write_text(json.dumps([b, a, dict(reversed(a.items())), a_with_define, b]), encoding='utf-8')
+    assert read_compile_db(compile_db) == [b, a, a_with_define]
+
+
+def test_filter_sources_rejects_an_invalid_regular_expression():
+    with pytest.raises(FatalError, match='not a valid regular expression'):
+        filter_sources(SOURCES, include=['['])
+
+
+def test_plugins_from_the_command_line_must_exist(tmp_path):
+    plugin = tmp_path / 'plugin.so'
+    plugin.write_bytes(b'')
+    assert plugins_from_command_line([str(plugin), f' {plugin} ', '']) == [plugin.resolve()]
+    with pytest.raises(FatalError, match='did not exist or was not a file'):
+        plugins_from_command_line([str(plugin), str(tmp_path / 'missing.so')])
+
+
+def test_plugins_from_the_environment_are_ignored_when_missing(tmp_path, monkeypatch, capsys):
+    plugin = tmp_path / 'plugin.so'
+    plugin.write_bytes(b'')
+    monkeypatch.setenv('CLANG_TIDY_PLUGINS', f'{plugin};{tmp_path / "missing.so"}')
+    monkeypatch.setenv('CLANG_TIDIER_PLUGINS', str(plugin))
+    assert plugins_from_environment() == [plugin.resolve()]
+    output = capsys.readouterr().out
+    assert output.count('it will be ignored') == 1
+    assert 'missing.so' in output
 
 
 def test_report_highlights_each_path_once_when_both_streams_have_content(tmp_path):
@@ -542,6 +865,48 @@ def test_report_labels_only_with_both_streams(tmp_path):
     assert report == '[check-a]\n[check-b]'
 
 
+def test_report_labels_only_lists_errors(tmp_path):
+    src = tmp_path / 'a.cpp'
+    stdout = '\n'.join(
+        [
+            f"{src}:1:10: error: 'missing.hpp' file not found [clang-diagnostic-error]",
+            '    1 | #include "missing.hpp"',
+            f'{src}:2:1: warning: thing [check-a]',
+            f'{src}:3:1: error: promoted [check-b,-warnings-as-errors]',
+        ]
+    )
+    stderr = f'error: unknown argument [clang-diagnostic-error]\nerror: cannot find the plugin\nError while processing {src}.'
+    report = format_problems(src, stdout, stderr, returncode=1, labels_only=True)
+    assert report.splitlines() == [
+        '[-warnings-as-errors]',
+        '[check-a]',
+        '[check-b]',
+        '[clang-diagnostic-error]',
+        'error: cannot find the plugin',
+        'clang-tidy subprocess exited with code 1.',
+    ]
+
+
+def test_report_with_relative_paths(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    src = (tmp_path / 'a.cpp').resolve()
+    header = (tmp_path / 'some dir' / 'b.hpp').resolve()
+    stdout = '\n'.join(
+        [
+            f'{src}:1:1: warning: first [check-a]',
+            f'{header}:2:2: warning: second [check-b]',
+            f'{header}:3:3: note: {header} is not a location here',
+            'c.hpp:4:4: error: third [check-c]',
+        ]
+    )
+    report = format_problems(src, stdout, '', relative_paths=True).splitlines()
+    assert report[1] == f'Problems found in {bright("a.cpp")}:'
+    assert [line.split(' ')[0] for line in report[2:]] == [f'{bright("a.cpp")}:1:1:', 'some', 'some', 'c.hpp:4:4:']
+    assert report[3].startswith(f'{Path("some dir", "b.hpp")}:2:2: ')
+    assert report[4].endswith(f'{header} is not a location here')
+    assert str(header) in format_problems(src, stdout, '').splitlines()[3]
+
+
 def test_report_werror_promotes_warnings_to_errors(tmp_path):
     src = tmp_path / 'a.cpp'
     report = format_problems(src, f'{src}:1:1: warning: thing [check-a]', '', werror=True)
@@ -562,23 +927,13 @@ def test_worker_count_survives_an_unknown_cpu_count(monkeypatch):
 
 def test_worker_count_defaults_to_the_cpu_count(monkeypatch):
     monkeypatch.setattr(os, 'cpu_count', lambda: 16)
-    monkeypatch.setattr(cli, 'IS_WINDOWS', False)
     assert worker_count(None, 100) == 16
     assert worker_count(None, 3) == 3
 
 
 def test_worker_count_is_bounded_by_threads_and_jobs(monkeypatch):
     monkeypatch.setattr(os, 'cpu_count', lambda: 16)
-    monkeypatch.setattr(cli, 'IS_WINDOWS', False)
     assert worker_count(4, 100) == 4
     assert worker_count(32, 3) == 3
     assert worker_count(32, 100) == 16
     assert worker_count(0, 3) == 1
-
-
-def test_worker_count_is_capped_at_61_on_windows(monkeypatch):
-    monkeypatch.setattr(os, 'cpu_count', lambda: 128)
-    monkeypatch.setattr(cli, 'IS_WINDOWS', True)
-    assert worker_count(128, 1000) == 61
-    monkeypatch.setattr(cli, 'IS_WINDOWS', False)
-    assert worker_count(128, 1000) == 128

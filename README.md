@@ -49,9 +49,16 @@ options:
   --fix, --no-fix       attempt to apply clang-tidy fixes where possible.
   --plugins <path...> [<path...> ...]
                         one or more plugins to load.
-
-v0.11.2 - github.com/marzer/clang-tidier
 ```
+
+## Sessions
+
+`clang-tidier` saves a list of the files that passed, and skips them on the next run. A file is checked again if it
+changes. All files are checked again if the compilation database, the nearest `.clang-tidy`, the plugins or the
+clang-tidy version change, or after every file has passed.
+
+A change to a header is not detected, and neither is a change to a parent `.clang-tidy` that is used through
+`InheritParentConfig`. Use `--no-session` to check every file.
 
 ## Clang-tidy plugins
 
@@ -73,6 +80,7 @@ via environment variable will be ignored with a warning if they are not found.
 | 0     | No issues were found                            |
 | 1     | Issues were found                               |
 | 2     | The command line could not be parsed            |
+| 130   | The run was interrupted with Ctrl+C             |
 | 255   | A fatal error occurred (shows as -1 on Windows) |
 
 A bad `--batch` value and a missing compilation database or plugin are fatal errors.

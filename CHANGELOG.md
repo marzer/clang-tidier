@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.14.0 - 2026-12-23
+
+- fixed compiler flags such as `-Wformat=2`, `-fsanitize=address,undefined` and `-Wp,-D_FORTIFY_SOURCE=3` causing every file to fail
+- fixed Ctrl+C exiting with 0; it now exits with 130
+- fixed a rare hang on Ctrl+C
+- fixed Ctrl+C during `--fix` applying the fixes found so far (when `clang-apply-replacements` is available)
+- fixed an invalid regular expression or compilation database being reported as an internal bug
+- fixed `--fix` corrupting headers shared between sources when `clang-apply-replacements` is missing, by fixing one file at a time
+- fixed a source that is not UTF-8 stopping the run
+- fixed a crash on Windows when piped output contained a character that the system code page lacks
+- fixed compilation databases that use the `arguments` key being rejected
+- fixed `.gitignore` rules being ignored when the build directory is outside the repository
+- fixed `--relative-paths` not applying to headers
+- fixed `--labels-only` splitting compile errors into words
+- fixed clang-tidier failing on Linux and macOS after another user of the machine had run it
+- added a warning when git cannot apply the `.gitignore` rules
+- reduced the start-up time for projects with many sources
+
 ## v0.13.0 - 2026-12-17
 
 - added `--gitignore`, `--no-gitignore`

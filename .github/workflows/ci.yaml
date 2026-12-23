@@ -67,18 +67,31 @@ jobs:
         strategy:
             fail-fast: false
             matrix:
+                os:
+                    - ubuntu-latest
                 python:
-                    - "3.9"
                     - "3.10"
                     - "3.11"
                     - "3.12"
                     - "3.13"
-        runs-on: ubuntu-24.04
+                    - "3.14"
+                include:
+                    # setup-python has no 3.9 for newer versions of ubuntu
+                    - os: ubuntu-24.04
+                      python: "3.9"
+                    - os: windows-latest
+                      python: "3.14"
+                    - os: macos-latest
+                      python: "3.14"
+        runs-on: ${{ matrix.os }}
         steps:
             - uses: actions/checkout@v6
             - uses: actions/setup-python@v6
               with:
                   python-version: "${{ matrix.python }}"
+            - name: Add clang-tidy to PATH
+              if: runner.os == 'macOS'
+              run: printf '%s\n' "$(brew --prefix)"/opt/llvm@*/bin >> "$GITHUB_PATH"
             - name: Install clang-tidier
               run: |
                   python -m pip install --upgrade pip
@@ -98,6 +111,7 @@ jobs:
                 version:
                     - "14"
                     - "20"
+        # newer versions have no clang-tidy 14, and their clang-tidy 20 reads header filters correctly
         runs-on: ubuntu-24.04
         defaults:
             run:
